@@ -39,6 +39,8 @@ pemu-x64-jit: src/pemu_x64.c src/pemu.c
 
 install:
 	install -Dm755 prx          $(DESTDIR)$(BINDIR)/prx
+	@# Termux has no /usr/bin/env: point the shebang at the real bash
+	@if [ ! -x /usr/bin/env ] && b=$$(command -v bash); then sed -i "1s|^#!/usr/bin/env bash|#!$$b|" $(DESTDIR)$(BINDIR)/prx; fi
 	install -Dm644 src/prx.c     $(DESTDIR)$(DATADIR)/src/prx.c
 	install -Dm644 src/ldpatch.c $(DESTDIR)$(DATADIR)/src/ldpatch.c
 	install -Dm644 src/pemu.c     $(DESTDIR)$(DATADIR)/src/pemu.c
