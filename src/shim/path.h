@@ -12,6 +12,12 @@ static int in_bind(const char*g) {
     }
     return best;
 }
+/* true when a non-identity bind lives below guest dir g (so an identity bind on g must not short-circuit the walk) */
+static int sub_bind(const char*g, size_t gl) {
+    for (int i = 0; i<g_nb; i++)
+        if (!g_bid[i] && g_bindlen[i]>gl && strncmp(g_bind[i], g, gl) == 0 && g_bind[i][gl] == '/') return 1;
+    return 0;
+}
 static int hasroot(const char*p) {
     return g_rl && strncmp(p, g_root, g_rl) == 0 && (p[g_rl] == 0 || p[g_rl] == '/');
 }
@@ -174,7 +180,7 @@ static int canon(const char*gin, char*res, int follow, int*bind) {
         res[rl] = 0;
         p = e;
         int bi = in_bind(res);
-        if (bi && g_bid[bi-1]) {
+        if (bi && g_bid[bi-1] && !sub_bind(res, rl)) {
             if (has_dotdot(p)) continue;
             size_t tl = strlen(p);
             if (rl+tl >= PM) {
