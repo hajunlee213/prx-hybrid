@@ -140,19 +140,15 @@ EXP int getpeername(int fd, void*a, unsigned*l) {
     if (r == 0) un_strip(a, l);
     return r;
 }
-EXP int accept(int fd, void*a, unsigned*l) {
-    static int(*f)(int, void*, unsigned*);
-    if (!f) f = nextsym("accept");
-    int r = f(fd, a, l);
-    if (r >= 0) un_strip(a, l);
-    return r;
-}
 EXP int accept4(int fd, void*a, unsigned*l, int fl) {
     static int(*f)(int, void*, unsigned*, int);
     if (!f) f = nextsym("accept4");
     int r = f(fd, a, l, fl);
     if (r >= 0) un_strip(a, l);
     return r;
+}
+EXP int accept(int fd, void*a, unsigned*l) {
+    return accept4(fd, a, l, 0);
 }
 #define SOL_SOCKET_ 1
 #define SO_PASSCRED_ 16
