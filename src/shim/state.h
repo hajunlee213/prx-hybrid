@@ -13,6 +13,7 @@ static int g_noargv0;
 /* comma-separated list of IPv4 and/or IPv6 literals */
 static char g_dns[512] = "8.8.8.8,1.1.1.1";
 static char g_self_exe[PM];
+static char g_sess[128];
 static int g_fake;
 static int g_trace;
 static u32 g_ruid, g_rgid;

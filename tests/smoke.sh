@@ -2,9 +2,16 @@
 # Smoke tests: no root, no network, no real rootfs needed.
 set -eu
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-PRX="$HERE/prx"
 T="$HERE/tests/.tmp"
 rm -rf "$T"; mkdir -p "$T/home"
+if [ -x /usr/bin/env ]; then
+  PRX="$HERE/prx"
+else
+  sed "1s|^#!/usr/bin/env bash|#!$(command -v bash)|" "$HERE/prx" > "$T/prx"
+  chmod +x "$T/prx"
+  ln -s "$HERE/src" "$T/src"
+  PRX="$T/prx"
+fi
 export HOME="$T/home"
 unset PRX_HOME XDG_DATA_HOME
 pass=0
@@ -84,7 +91,13 @@ want4="$(printf 'nameserver 5.6.7.8\nnameserver 2001:db8::1\nnameserver 2606:470
 grep -q "ignoring invalid DNS server '1.2.3.4%s'" "$T/err" && grep -q "ignoring invalid DNS server '999.1.1.1'" "$T/err" && ok "invalid DNS entries are reported" || fail "invalid DNS entries are reported"
 grep -q 'zone addresses are not supported' "$T/err" && ok "scoped IPv6 DNS entry is reported" || fail "scoped IPv6 DNS entry is reported"
 "$PRX" remove t4 >/dev/null 2>&1
+CCB="$(command -v "${CC:-cc}" || command -v cc || command -v gcc || command -v clang || true)"
+GLIBC_HOST=0
+if [ -n "$CCB" ] && printf 'extern int *__errno_location(void); int main(void){return !__errno_location();}\n' | "$CCB" -x c - -o "$T/glchk" 2>/dev/null; then
+  GLIBC_HOST=1; rm -f "$T/glchk"
+fi
 # shim: groups with >32 members, >48 KiB passwd/group, IPv6 literal parsing
+if [ "$GLIBC_HOST" = 1 ]; then
 mkdir -p "$T/shimroot/etc"
 awk 'BEGIN {
   print "root:x:0:"
@@ -99,10 +112,13 @@ awk 'BEGIN {
   for (i = 0; i < 2500; i++) printf "u%d:x:%d:%d:%s:/home/u%d:/bin/sh\n", i, 10000 + i, 10000 + i, g, i
   print "lastuser:x:99999:99999:Last:/home/last:/bin/bash"
 }' > "$T/shimroot/etc/passwd"
-if "${CC:-cc}" -w -o "$T/shim_unit" "$HERE/tests/shim_unit.c" 2>"$T/err" && "$T/shim_unit" "$T/shimroot" >/dev/null; then
+if "$CCB" -w -o "$T/shim_unit" "$HERE/tests/shim_unit.c" 2>"$T/err" && "$T/shim_unit" "$T/shimroot" >/dev/null; then
   ok "shim: >32 group members, >48 KiB passwd/group, IPv6 literals"
 else
   cat "$T/err" >&2; fail "shim: >32 group members, >48 KiB passwd/group, IPv6 literals"
+fi
+else
+  ok "shim_unit: skipped (non-glibc host libc)"
 fi
 
 # rootfs symlinks must not redirect writes to the host
@@ -119,8 +135,7 @@ grep -q pam_permit "$HOME/.local/share/prx/rootfs/t3$T/decoy/pam-sudo" && ok "wr
 
 # shim: sched_getaffinity errors and long bind paths
 SHIMSO="$HOME/.local/share/prx/lib/libprx.so"
-CCB="$(command -v "${CC:-cc}" || command -v cc || command -v gcc || command -v clang || true)"
-if [ -n "$CCB" ] && [ -f "$SHIMSO" ]; then
+if [ "$GLIBC_HOST" = 1 ] && [ -f "$SHIMSO" ]; then
 cat > "$T/aff.c" <<'CEOF'
 #define _GNU_SOURCE
 #include <sched.h>
@@ -180,6 +195,8 @@ echo 'insider:x:4343:4343::/h:/bin/sh' > "$T/fsl2/data/pw"
 ln -s ../data/pw "$T/fsl2/etc/passwd"
 [ "$(env -i PRX_ROOTFS="$T/fsl" PRX_SHIM="$SHIMSO" LD_PRELOAD="$SHIMSO" "$T/pw" hostonly)" = "(null)" ] && ok "absolute /etc/passwd symlink cannot reach host files" || fail "absolute /etc/passwd symlink cannot reach host files"
 [ "$(env -i PRX_ROOTFS="$T/fsl2" PRX_SHIM="$SHIMSO" LD_PRELOAD="$SHIMSO" "$T/pw" insider)" = "insider" ] && ok "relative /etc/passwd symlink inside the rootfs works" || fail "relative /etc/passwd symlink inside the rootfs works"
+else
+ok "shim: host LD_PRELOAD tests skipped (non-glibc host libc)"
 fi
 # ldpatch writes atomically: no temp file is left behind, also on failure
 LDP="$HOME/.local/share/prx/lib/ldpatch"
@@ -214,7 +231,7 @@ if PRX_QEMU="$T/qstub" "$PRX" login i3 -- true >"$T/o386" 2>"$T/e386"; then
 if grep -q 'Guest shim built' "$T/e386"; then
 grep -q 'ld-linux.so.2 --library-path' "$T/o386" && grep -q 'i386-linux-gnu' "$T/o386" && ok "i386 guest launched through qemu with its own loader" || fail "i386 guest launched through qemu with its own loader"
 grep -q 'SETENV: LD_PRELOAD=.*libprx-i386.so' "$T/o386" && ok "i386 shim preloaded via QEMU_SET_ENV" || fail "i386 shim preloaded via QEMU_SET_ENV"
-if command -v file >/dev/null 2>&1; then file -L "$HOME/.local/share/prx/lib/libprx-i386.so" | grep -q 'ELF 32-bit.*80386' && ok "i386 shim is an ELF32 Intel 80386 object" || fail "i386 shim is an ELF32 Intel 80386 object"; fi
+if command -v file >/dev/null 2>&1; then file -L "$HOME/.local/share/prx/lib/libprx-i386.so" | grep -qE 'ELF 32-bit.*(80386|i386)' && ok "i386 shim is an ELF32 Intel 80386 object" || fail "i386 shim is an ELF32 Intel 80386 object"; fi
 else ok "i386 shim build skipped (no 32-bit capable compiler)"; fi
 else grep -q 'Cross-compiling the shim for i386 needs' "$T/e386" && ok "i386 shim build skipped (no 32-bit capable compiler)" || fail "i386 login with stub qemu"; fi
 "$PRX" remove i3 >/dev/null 2>&1
@@ -230,7 +247,7 @@ case "$r386" in
 esac
 
 # shim: libc calls that read config files internally must see the guest's files
-if [ -n "${CCB:-}" ] && [ -f "${SHIMSO:-}" ]; then
+if [ "$GLIBC_HOST" = 1 ] && [ -f "${SHIMSO:-}" ]; then
 FR="$T/fsroot"; mkdir -p "$FR/etc" "$FR/dev/shm" "$FR/tmp"
 printf 'prxsvc 4242/tcp prxalias\n' > "$FR/etc/services"; printf 'prxproto 250 PRXP\n' > "$FR/etc/protocols"
 printf '10.9.8.7 prxhost\n127.0.0.1 localhost\n' > "$FR/etc/hosts"; printf 'prxdev /m ext4 rw 0 0\n' > "$FR/etc/mtab"
@@ -238,6 +255,136 @@ printf '10.9.8.7 prxhost\n127.0.0.1 localhost\n' > "$FR/etc/hosts"; printf 'prxd
 if "$CCB" -w -o "$T/shim_fs" "$HERE/tests/shim_fs.c" 2>"$T/err"; then
 env -i PRX_ROOTFS="$FR" PRX_SHIM="$SHIMSO" PRX_SECCOMP=0 LD_PRELOAD="$SHIMSO" "$T/shim_fs" "$FR" && ok "shim: services/protocols, hosts_r, shm_open, mkostemps, ftok, setmntent, scandirat use the guest's files" || fail "shim: guest file lookups (status $?)"
 else cat "$T/err" >&2; fail "shim_fs test compiles"; fi
+else
+ok "shim_fs: skipped (non-glibc host libc)"
+fi
+
+# watcher: event-driven pipe EOF, zero polling, zero FD leak, SIGKILL reap, concurrent isolation, PRX_KEEP=1
+if [ -f "${SHIMSO:-}" ]; then
+mkdir -p "$T/fsw/lib" "$T/fsw/bin" "$T/fsw/etc"
+: > "$T/fsw/lib/ld-linux.so.2"
+printf '#!/bin/sh\n' > "$T/fsw/bin/sh"
+chmod +x "$T/fsw/lib/ld-linux.so.2" "$T/fsw/bin/sh"
+tar -C "$T/fsw" -czf "$T/fsw.tar.gz" .
+"$PRX" install tw "$T/fsw.tar.gz" >/dev/null 2>&1 || fail "install tw"
+cp "$SHIMSO" "$HOME/.local/share/prx/lib/libprx-i386.so"
+touch "$HOME/.local/share/prx/lib/libprx-i386.so"
+cat > "$T/wstub" <<WEOF
+#!$(command -v bash)
+export PATH="$PATH"
+case "\$*" in *--help*) echo "  --argv0 STRING"; exit 0;; esac
+mode="\${!#}"
+case "\$mode" in
+fds)
+  for p in /proc/\$\$/fd/*; do
+    fd="\${p##*/}"
+    if [ "\$fd" -ge 3 ] 2>/dev/null && [ -e "\$p" ]; then echo "\$fd"; fi
+  done
+  ;;
+rc42) exit 42 ;;
+hold)
+  setsid sleep 30 </dev/null >/dev/null 2>&1 &
+  c=\$!
+  printf '%s %s\n' "\$\$" "\$c"
+  exec sleep 30
+  ;;
+keep)
+  setsid sleep 30 </dev/null >/dev/null 2>&1 &
+  printf '%s\n' "\$!"
+  ;;
+esac
+WEOF
+chmod +x "$T/wstub"
+
+base_fds="$("$T/wstub" fds | sort -n)"
+prx_fds="$(PRX_QEMU="$T/wstub" "$PRX" login tw -- fds | sort -n)"
+[ "$prx_fds" = "$base_fds" ] && ok "watcher: no FD leaked to guest" || fail "watcher: FD leaked to guest ($prx_fds vs $base_fds)"
+
+base_fd9="$( ( exec 9</dev/null; "$T/wstub" fds ) | sort -n )"
+prx_fd9="$( ( exec 9</dev/null; PRX_QEMU="$T/wstub" "$PRX" login tw -- fds ) | sort -n )"
+[ "$prx_fd9" = "$base_fd9" ] && ok "watcher: caller FD preserved with zero extra FDs" || fail "watcher: caller FD mismatch ($prx_fd9 vs $base_fd9)"
+
+rcw=0
+PRX_QEMU="$T/wstub" "$PRX" login tw -- rc42 >/dev/null 2>&1 || rcw=$?
+[ "$rcw" = 42 ] && ok "watcher: normal exit preserves exit status" || fail "watcher: normal exit status $rcw"
+
+PRX_QEMU="$T/wstub" "$PRX" login tw -- hold >"$T/holdA.out" 2>"$T/holdA.err" &
+prxA=$!
+gpidA="" cpidA=""
+for _ in $(seq 1 40); do
+  if [ -s "$T/holdA.out" ]; then read -r gpidA cpidA < "$T/holdA.out" || true; fi
+  [ -n "$cpidA" ] && break
+  sleep 0.05
+done
+[ -n "$gpidA" ] && [ -n "$cpidA" ] || fail "watcher: session A failed to start"
+wpidA=""
+for _ in $(seq 1 20); do
+  for stf in /proc/[0-9]*/stat; do
+    read -r stline < "$stf" 2>/dev/null || continue
+    stpid="${stline%% *}"
+    strest="${stline##*) }"
+    read -r _ stppid _ <<< "$strest" || continue
+    if [ "$stppid" = "$prxA" ] && [ "$stpid" != "$gpidA" ]; then
+      wpidA="$stpid"; break 2
+    fi
+  done
+  sleep 0.05
+done
+[ -n "$wpidA" ] || fail "watcher: could not locate watcher process"
+sleep 0.3
+sw1="$(awk '/^(voluntary|nonvoluntary)_ctxt_switches:/ {s+=$2} END {print s+0}' "/proc/$wpidA/status" 2>/dev/null || echo -1)"
+wkids=0
+for stf in /proc/[0-9]*/stat; do
+  read -r stline < "$stf" 2>/dev/null || continue
+  strest="${stline##*) }"
+  read -r _ stppid _ <<< "$strest" || continue
+  if [ "$stppid" = "$wpidA" ]; then wkids=$((wkids+1)); fi
+done
+sleep 2.2
+sw2="$(awk '/^(voluntary|nonvoluntary)_ctxt_switches:/ {s+=$2} END {print s+0}' "/proc/$wpidA/status" 2>/dev/null || echo -2)"
+[ "$wkids" -eq 0 ] && [ "$sw1" -ge 0 ] && [ "$sw1" = "$sw2" ] && ok "watcher: zero polling and zero child forks while idle ($sw1 == $sw2)" || fail "watcher: polling detected (kids=$wkids sw1=$sw1 sw2=$sw2)"
+
+PRX_QEMU="$T/wstub" "$PRX" login tw -- hold >"$T/holdB.out" 2>"$T/holdB.err" &
+prxB=$!
+gpidB="" cpidB=""
+for _ in $(seq 1 40); do
+  if [ -s "$T/holdB.out" ]; then read -r gpidB cpidB < "$T/holdB.out" || true; fi
+  [ -n "$cpidB" ] && break
+  sleep 0.05
+done
+[ -n "$gpidB" ] && [ -n "$cpidB" ] || fail "watcher: session B failed to start"
+
+kill -KILL "$prxA" 2>/dev/null || true
+wait "$prxA" 2>/dev/null || true
+reapedA=0
+for _ in $(seq 1 30); do
+  if ! kill -0 "$cpidA" 2>/dev/null && ! kill -0 "$wpidA" 2>/dev/null; then
+    reapedA=1; break
+  fi
+  sleep 0.05
+done
+[ "$reapedA" = 1 ] && ok "watcher: SIGKILL reaps session A setsid child quickly" || fail "watcher: session A child survived SIGKILL ($cpidA)"
+kill -0 "$prxB" 2>/dev/null && kill -0 "$cpidB" 2>/dev/null && ok "watcher: concurrent session B stays isolated" || fail "watcher: concurrent session B was killed"
+
+kill -KILL "$prxB" 2>/dev/null || true
+wait "$prxB" 2>/dev/null || true
+reapedB=0
+for _ in $(seq 1 30); do
+  if ! kill -0 "$cpidB" 2>/dev/null; then reapedB=1; break; fi
+  sleep 0.05
+done
+[ "$reapedB" = 1 ] && ok "watcher: session B child reaped on SIGKILL" || fail "watcher: session B child survived SIGKILL ($cpidB)"
+
+kpid="$(PRX_KEEP=1 PRX_QEMU="$T/wstub" "$PRX" login tw -- keep)"
+[ -n "$kpid" ] && kill -0 "$kpid" 2>/dev/null && ok "watcher: PRX_KEEP=1 leaves guest child running" || fail "watcher: PRX_KEEP=1 did not preserve child"
+kill -KILL "$kpid" 2>/dev/null || true
+
+leftover_fifo=0
+for f in "${TMPDIR:-/tmp}"/.prx-watch.* /tmp/.prx-watch.* "$HOME/.local/share/prx/lib"/.prx-watch.*; do
+  if [ -e "$f" ]; then leftover_fifo=1; fi
+done
+[ "$leftover_fifo" -eq 0 ] && ok "watcher: no leftover FIFO artifacts" || fail "watcher: leftover FIFO artifacts found"
+"$PRX" remove tw >/dev/null 2>&1
 fi
 
 "$PRX" remove t1 >/dev/null 2>&1 && "$PRX" remove t2 >/dev/null 2>&1

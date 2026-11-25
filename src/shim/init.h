@@ -47,6 +47,7 @@ static void prx_do_init(char**envp) {
         else if (envmatch(s, "PRX_BIND")) copyval(g_bindenv, sizeof g_bindenv, s+9);
         else if (envmatch(s, "PRX_DNS")) copyval(g_dns, sizeof g_dns, s+8);
         else if (envmatch(s, "PRX_SELF_EXE")) copyval(g_self_exe, PM, s+13);
+        else if (envmatch(s, "PRX_SESSION")) copyval(g_sess, sizeof g_sess, s+12);
         else if (envmatch(s, "PRX_NO_ARGV0")) g_noargv0 = (s[13] == '1');
         else if (envmatch(s, "PRX_SECCOMP")) g_seccomp = (s[12] != '0');
         else if (envmatch(s, "PRX_TRACE")) g_trace = (s[10] == '1');

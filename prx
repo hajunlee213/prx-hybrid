@@ -110,11 +110,14 @@ if "$cc" --version 2>/dev/null | grep -qi clang; then
 if command -v ld.lld >/dev/null 2>&1; then extra="$extra -fuse-ld=lld -Wl,--pack-dyn-relocs=none"; fi
 [ "$ARCH" = aarch64 ] && extra="$extra -mbranch-protection=none"
 fi
+local shim_tmp="$SHIM.tmp.$$" ldp_tmp="$PRX_HOME/lib/ldpatch.tmp.$$"
 "$cc" -O2 -fPIC -shared -nostdlib -ffreestanding -fno-stack-protector \
 -fno-builtin -Wl,-z,undefs -Wl,-soname,libprx.so $extra \
-${PRX_SHIM_CFLAGS:-} -o "$SHIM" "$SRCDIR/prx.c" || die "Failed to build shim: $SHIM"
+${PRX_SHIM_CFLAGS:-} -o "$shim_tmp" "$SRCDIR/prx.c" || { rm -f "$shim_tmp"; die "Failed to build shim: $SHIM"; }
+mv -f "$shim_tmp" "$SHIM"
 info "Shim built successfully: $SHIM"
-"$cc" -O2 -o "$PRX_HOME/lib/ldpatch" "$SRCDIR/ldpatch.c" || die "Failed to build ldpatch"
+"$cc" -O2 -o "$ldp_tmp" "$SRCDIR/ldpatch.c" || { rm -f "$ldp_tmp"; die "Failed to build ldpatch"; }
+mv -f "$ldp_tmp" "$PRX_HOME/lib/ldpatch"
 info "Loader patch tool built successfully: $PRX_HOME/lib/ldpatch"
 # Optional: built-in experimental emulator (qemu-user alternative):
 #   x86_64 host -> pemu.c     (runs aarch64 rootfs)
@@ -206,9 +209,11 @@ extra="-Wl,-z,max-page-size=65536"
 [ "$garch" = i386 ] && case "$cc" in *i[3-6]86-*) ;; *) tflag="-m32" ;; esac
 fi
 [ "$garch" = aarch64 ] && extra="$extra -mbranch-protection=none"
+local out_tmp="$out.tmp.$$"
 "$cc" ${tflag:+"$tflag"} -O2 -fPIC -shared -nostdlib -ffreestanding -fno-stack-protector \
 -fno-builtin -Wl,-z,undefs -Wl,-soname,libprx.so $extra \
-${PRX_SHIM_CFLAGS:-} -o "$out" "$SRCDIR/prx.c" || die "Failed to cross-compile shim for $garch (CC=$cc must be able to target $garch; clang also needs lld)"
+${PRX_SHIM_CFLAGS:-} -o "$out_tmp" "$SRCDIR/prx.c" || { rm -f "$out_tmp"; die "Failed to cross-compile shim for $garch (CC=$cc must be able to target $garch; clang also needs lld)"; }
+mv -f "$out_tmp" "$out"
 info "Guest shim built successfully: $out"
 }
 verify_sha256() {
@@ -224,35 +229,54 @@ fi
 info "SHA-256 verified"
 }
 rootdir() { echo "$PRX_HOME/rootfs/$1"; }
-# prx_session PID: set PRX_SESS to the PRX_SESSION value of a process ("-" if it
-# has none). Pure bash, no fork per process (this runs for every entry of /proc).
+# prx_session PID: set PRX_SESS and PRX_RFS from /proc/PID/environ ("-" / "" if
+# absent). Pure bash, no fork per process (this runs for every entry of /proc).
 prx_session() {
 local e
 PRX_SESS="-"
+PRX_RFS=""
 { while IFS= read -r -d '' e; do
-case "$e" in PRX_SESSION=*) PRX_SESS="${e#PRX_SESSION=}"; break ;; esac
+case "$e" in
+PRX_SESSION=*) PRX_SESS="${e#PRX_SESSION=}" ;;
+PRX_ROOTFS=*)  PRX_RFS="${e#PRX_ROOTFS=}" ;;
+esac
+if [ "$PRX_SESS" != "-" ] && [ -n "$PRX_RFS" ]; then break; fi
 done < "/proc/$1/environ"; } 2>/dev/null || true
 }
 prx_reap() {
 [ "${PRX_KEEP:-0}" = 1 ] && return 0
-local tok="${1:-}" rdir="${2:-}"
-local p pid exe_link target_pids="" PRX_SESS="-"
+local tok="${1:-}" rdir="${2:-}" pglead="${3:-0}"
+local p pid exe_link target_pids="" fallback_pids="" other_sess=0 PRX_SESS="-" PRX_RFS=""
 trap '' TERM HUP INT
-kill -TERM -$$ 2>/dev/null || true
+if [ "$pglead" = 1 ]; then kill -TERM -$$ 2>/dev/null || true; fi
 for p in /proc/[0-9]*; do
 pid="${p#/proc/}"
-[ "$pid" = "$$" ] && continue
+if [ "$pid" = "$$" ] || [ "$pid" = "${BASHPID:-$$}" ]; then continue; fi
 [ -r "$p/environ" ] || continue
 prx_session "$pid"
 if [ -n "$tok" ] && [ "$PRX_SESS" = "$tok" ]; then
 target_pids="$target_pids $pid"
-elif [ "$PRX_SESS" = "-" ] && [ -n "$rdir" ]; then
+elif [ "$PRX_SESS" != "-" ]; then
+if [ -n "$rdir" ] && [ "$PRX_RFS" = "$rdir" ]; then
+other_sess=1
+elif [ -n "$rdir" ] && [ -z "$PRX_RFS" ]; then
+exe_link="$(readlink -f "$p/exe" 2>/dev/null || true)"
+case "$exe_link" in "$rdir"|"$rdir"/*) other_sess=1 ;; esac
+fi
+elif [ -n "$rdir" ]; then
+if [ "$PRX_RFS" = "$rdir" ]; then
+fallback_pids="$fallback_pids $pid"
+else
 exe_link="$(readlink -f "$p/exe" 2>/dev/null || true)"
 case "$exe_link" in
-"$rdir"|"$rdir"/*) target_pids="$target_pids $pid" ;;
+"$rdir"|"$rdir"/*) fallback_pids="$fallback_pids $pid" ;;
 esac
 fi
+fi
 done
+if [ "$other_sess" = 0 ] && [ -n "$fallback_pids" ]; then
+target_pids="$target_pids$fallback_pids"
+fi
 [ -z "$target_pids" ] && return 0
 kill -TERM $target_pids 2>/dev/null || true
 sleep 0.15
@@ -816,10 +840,13 @@ for lcd in "$R/usr/lib/locale/C.utf8" "$R/usr/lib/locale/C.UTF-8"; do
 done
 if [ "$LANGV" = C ] && [ -s "$R/usr/lib/locale/locale-archive" ] && grep -aqi 'C\.utf-\?8' "$R/usr/lib/locale/locale-archive" 2>/dev/null; then LANGV=C.UTF-8; fi
 cd "$startdir"
-local tok="$$.$RANDOM$RANDOM" rc=0
-trap : INT
-( while kill -0 $$ 2>/dev/null; do sleep 1; done; prx_reap "$tok" "$R" ) >/dev/null 2>&1 </dev/null &
-local watcher=$!
+local tok="$$.$RANDOM$RANDOM" rc=0 pglead=0
+local stat_line stat_rest stat_pgrp
+if read -r stat_line < "/proc/$$/stat" 2>/dev/null; then
+stat_rest="${stat_line##*) }"
+read -r _ _ stat_pgrp _ <<< "$stat_rest"
+if [ "$stat_pgrp" = "$$" ]; then pglead=1; fi
+fi
 local -a term_envs=()
 [ -n "${COLORTERM:-}" ] && term_envs+=(COLORTERM="$COLORTERM")
 local user_val="root" home_val="/root"
@@ -847,24 +874,92 @@ fi
 # and TZ=:FILE for /etc/localtime. A user -e TZ=... still wins (it comes later).
 local -a tz_envs=(TZDIR="$R/usr/share/zoneinfo") tzf
 if tzf="$(rpath "$R" /etc/localtime 2>/dev/null)" && [ -f "$tzf" ]; then tz_envs+=(TZ=":$tzf"); else tz_envs+=(TZ=UTC); fi
-env -i \
-HOME="$home_val" USER="$user_val" LOGNAME="$user_val" SHELL="$gshell" \
-TERM="${TERM:-xterm-256color}" LANG="$LANGV" \
-LOCPATH="$R/usr/lib/locale" GCONV_PATH="$GCONV" \
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-PRX_ROOTFS="$R" PRX_SHIM="$SHIM" PRX_LIBPATH="$LP" PRX_BIND="$binds" \
-PRX_SESSION="$tok" PRX_SELF_EXE="$gshell" \
-PRX_DNS="$cur_dns" PRX_FAKEROOT="$fake" PRX_VUSER="$vuser" \
-PRX_TRACE="$trace" PRX_LOADER="$PL" PRX_NO_ARGV0="$NOARGV0" \
-PRX_SECCOMP="$seccomp" GLIBC_TUNABLES="$tun" \
-${ldenv[@]+"${ldenv[@]}"} \
-${term_envs[@]+"${term_envs[@]}"} \
-${tz_envs[@]+"${tz_envs[@]}"} \
-${extra_envs[@]+"${extra_envs[@]}"} \
-${runner[@]+"${runner[@]}"} "$LD" --library-path "$LP" ${argv0opt[@]+"${argv0opt[@]}"} "${prog[@]}" || rc=$?
+local rfd="" wfd="" watcher=""
+if [ "${PRX_KEEP:-0}" != 1 ]; then
+local rwfd="" fifo="" d
+# Primary: anonymous kernel pipe via /proc/self/fd (0 external forks, 0 disk I/O).
+if { exec {rfd}< <(:) && [ -n "$rfd" ]; } 2>/dev/null; then
+local psub="${!:-}"
+if ! { exec {wfd}>"/proc/self/fd/$rfd"; } 2>/dev/null; then
+exec {rfd}<&- 2>/dev/null || true
+rfd=""; wfd=""
+fi
+if [ -n "$psub" ]; then wait "$psub" 2>/dev/null || true; fi
+fi
+# Fallback: unlinked FIFO if /proc/self/fd pipe reopen is unavailable.
+if [ -z "$wfd" ]; then
+for d in "${TMPDIR:-}" /tmp "$PRX_HOME/lib"; do
+if [ -z "$d" ] || [ ! -d "$d" ] || [ ! -w "$d" ]; then continue; fi
+fifo="$d/.prx-watch.$$.$RANDOM"
+rm -f "$fifo" 2>/dev/null || true
+if mkfifo -m 0600 "$fifo" 2>/dev/null; then
+if { exec {rwfd}<>"$fifo" && exec {rfd}<"$fifo" && exec {wfd}>"$fifo"; } 2>/dev/null; then
+exec {rwfd}>&- 2>/dev/null || true
+rm -f "$fifo" 2>/dev/null || true
+break
+fi
+if [ -n "$rwfd" ]; then exec {rwfd}<&- 2>/dev/null || true; fi
+if [ -n "$rfd" ]; then exec {rfd}<&- 2>/dev/null || true; fi
+if [ -n "$wfd" ]; then exec {wfd}>&- 2>/dev/null || true; fi
+rm -f "$fifo" 2>/dev/null || true
+rfd=""; wfd=""; rwfd=""
+fi
+fifo=""
+done
+fi
+if [ -n "$wfd" ]; then
+(
+trap '' TERM HUP INT PIPE
+wclose="$wfd"; wmsg=""
+if [ -n "$wclose" ]; then exec {wclose}>&- 2>/dev/null || true; fi
+IFS= read -r -u "$rfd" wmsg || true
+exec {rfd}<&- 2>/dev/null || true
+if [ "$wmsg" != clean ]; then
+prx_reap "$tok" "$R" "$pglead"
+fi
+) >/dev/null 2>&1 </dev/null &
+watcher=$!
+exec {rfd}<&- 2>/dev/null || true
+rfd=""
+fi
+fi
+local -a launch=(
+env -i
+HOME="$home_val" USER="$user_val" LOGNAME="$user_val" SHELL="$gshell"
+TERM="${TERM:-xterm-256color}" LANG="$LANGV"
+LOCPATH="$R/usr/lib/locale" GCONV_PATH="$GCONV"
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PRX_ROOTFS="$R" PRX_SHIM="$SHIM" PRX_LIBPATH="$LP" PRX_BIND="$binds"
+PRX_SESSION="$tok" PRX_SELF_EXE="$gshell"
+PRX_DNS="$cur_dns" PRX_FAKEROOT="$fake" PRX_VUSER="$vuser"
+PRX_TRACE="$trace" PRX_LOADER="$PL" PRX_NO_ARGV0="$NOARGV0"
+PRX_SECCOMP="$seccomp" GLIBC_TUNABLES="$tun"
+${ldenv[@]+"${ldenv[@]}"}
+${term_envs[@]+"${term_envs[@]}"}
+${tz_envs[@]+"${tz_envs[@]}"}
+${extra_envs[@]+"${extra_envs[@]}"}
+${runner[@]+"${runner[@]}"} "$LD" --library-path "$LP" ${argv0opt[@]+"${argv0opt[@]}"} "${prog[@]}"
+)
+trap : INT
+if [ -n "$wfd" ]; then
+(
+gclose="$wfd"
+if [ -n "$gclose" ]; then exec {gclose}>&- 2>/dev/null || true; fi
+exec "${launch[@]}"
+) || rc=$?
+else
+"${launch[@]}" || rc=$?
+fi
 trap - INT
-kill "$watcher" 2>/dev/null || true
-prx_reap "$tok"
+if [ -n "$wfd" ]; then
+trap '' PIPE
+printf 'clean\n' 1>&"$wfd" 2>/dev/null || true
+exec {wfd}>&- 2>/dev/null || true
+wfd=""
+if [ -n "$watcher" ]; then wait "$watcher" 2>/dev/null || true; fi
+trap - PIPE
+fi
+prx_reap "$tok" "" "$pglead"
 exit "$rc"
 }
 cmd_fixperm() {

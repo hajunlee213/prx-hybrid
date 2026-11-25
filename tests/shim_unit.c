@@ -32,6 +32,21 @@ int main(int argc, char**argv) {
     if (parse_v6("1::2::3", 7, a) || parse_v6("12345::", 7, a) || parse_v6("1:2:3:4:5:6:7", 13, a)
         || parse_v6("fe80::1%eth0", 12, a) || parse_v6(":1", 2, a)) bad |= 256;
 
+    /* PRX_SESSION survives env -i via mkenv */
+    {
+        char *init_env[] = {"PRX_ROOTFS=/r", "PRX_SHIM=/s.so", "PRX_SESSION=123.456", "PRX_SECCOMP=0", NULL};
+        char *empty_env[] = {NULL};
+        struct ar a = {{0}, 0};
+        g_inited = 0;
+        prx_do_init(init_env);
+        char **ne = mkenv(&a, empty_env, 0, "/bin/sh");
+        int found_sess = 0;
+        for (int i = 0; ne && ne[i]; i++)
+            if (strcmp(ne[i], "PRX_SESSION=123.456") == 0) found_sess = 1;
+        if (!found_sess) bad |= 512;
+        afree(&a);
+    }
+
     printf("%d\n", bad);
     return bad ? 1 : 0;
 }
