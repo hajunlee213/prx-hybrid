@@ -156,13 +156,17 @@ EXP int accept(int fd, void*a, unsigned*l) {
 EXP int setsockopt(int fd, int level, int optname, const void*optval, unsigned int optlen) {
     static int(*real_setsockopt)(int, int, int, const void*, unsigned int);
     if (!real_setsockopt) real_setsockopt = nextsym("setsockopt");
-    if (level == SOL_SOCKET_ && optname == SO_PASSCRED_) return 0;
-    return real_setsockopt ? real_setsockopt(fd, level, optname, optval, optlen) : 0;
+    int r = real_setsockopt ? real_setsockopt(fd, level, optname, optval, optlen) : 0;
+    /* Try SO_PASSCRED for real (Chrome's zygote needs the kernel-attached sender
+       pid); only pretend success where the host refuses it. */
+    if (r<0 && level == SOL_SOCKET_ && optname == SO_PASSCRED_) return 0;
+    return r;
 }
 EXP int getsockopt(int fd, int level, int optname, void*optval, unsigned int*optlen) {
     static int(*real_getsockopt)(int, int, int, void*, unsigned int*);
     if (!real_getsockopt) real_getsockopt = nextsym("getsockopt");
     if (level == SOL_SOCKET_ && optname == SO_PASSCRED_) {
+        if (real_getsockopt && real_getsockopt(fd, level, optname, optval, optlen) == 0 && optval && *(int*) optval) return 0;
         if (optval && optlen && *optlen >= sizeof (int)) {
             *(int*) optval = 1;
             *optlen = sizeof (int);
