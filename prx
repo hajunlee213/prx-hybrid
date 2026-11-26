@@ -247,6 +247,7 @@ prx_reap() {
 [ "${PRX_KEEP:-0}" = 1 ] && return 0
 local tok="${1:-}" rdir="${2:-}" pglead="${3:-0}"
 local p pid exe_link target_pids="" fallback_pids="" other_sess=0 PRX_SESS="-" PRX_RFS=""
+local exe_sess="" exe_fall=""
 trap '' TERM HUP INT
 if [ "$pglead" = 1 ]; then kill -TERM -$$ 2>/dev/null || true; fi
 for p in /proc/[0-9]*; do
@@ -260,25 +261,38 @@ elif [ "$PRX_SESS" != "-" ]; then
 if [ -n "$rdir" ] && [ "$PRX_RFS" = "$rdir" ]; then
 other_sess=1
 elif [ -n "$rdir" ] && [ -z "$PRX_RFS" ]; then
-exe_link="$(readlink -f "$p/exe" 2>/dev/null || true)"
-case "$exe_link" in "$rdir"|"$rdir"/*) other_sess=1 ;; esac
+exe_sess="$exe_sess $pid"
 fi
 elif [ -n "$rdir" ]; then
 if [ "$PRX_RFS" = "$rdir" ]; then
 fallback_pids="$fallback_pids $pid"
 else
-exe_link="$(readlink -f "$p/exe" 2>/dev/null || true)"
-case "$exe_link" in
-"$rdir"|"$rdir"/*) fallback_pids="$fallback_pids $pid" ;;
-esac
+exe_fall="$exe_fall $pid"
 fi
 fi
 done
+# Signal this session's own processes first: the /proc/PID/exe checks below
+# fork once per process and can take seconds on a busy host.
+[ -n "$target_pids" ] && { kill -TERM $target_pids 2>/dev/null || true; }
+if [ "$other_sess" = 0 ] && [ -n "$exe_sess$exe_fall" ]; then
+# One find for all exe links instead of a readlink fork per process
+# (/proc/PID/exe targets are already canonical).
+local -a exe_paths=()
+for pid in $exe_sess $exe_fall; do exe_paths+=("/proc/$pid/exe"); done
+while IFS=$'\t' read -r p exe_link; do
+pid="${p#/proc/}"; pid="${pid%/exe}"
+case "$exe_link" in "$rdir"|"$rdir"/*) ;; *) continue ;; esac
+case " $exe_sess " in
+*" $pid "*) other_sess=1 ;;
+*) fallback_pids="$fallback_pids $pid" ;;
+esac
+done < <(find "${exe_paths[@]}" -maxdepth 0 -printf '%p\t%l\n' 2>/dev/null)
+fi
 if [ "$other_sess" = 0 ] && [ -n "$fallback_pids" ]; then
+kill -TERM $fallback_pids 2>/dev/null || true
 target_pids="$target_pids$fallback_pids"
 fi
 [ -z "$target_pids" ] && return 0
-kill -TERM $target_pids 2>/dev/null || true
 sleep 0.15
 for pid in $target_pids; do
 if [ -d "/proc/$pid" ]; then
