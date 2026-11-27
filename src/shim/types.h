@@ -49,6 +49,7 @@ typedef long long s64;
 #define ELOOP 40
 #define ENOMEM 12
 #define EINTR 4
+#define EIO 5
 #define ESTALE 116
 #define ENOSPC 28
 #define EOPNOTSUPP 95

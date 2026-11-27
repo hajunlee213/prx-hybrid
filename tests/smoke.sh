@@ -292,6 +292,12 @@ keep)
   setsid sleep 30 </dev/null >/dev/null 2>&1 &
   printf '%s\n' "\$!"
   ;;
+stderr)
+  echo "guest-stderr-ok" >&2
+  ;;
+env)
+  printf 'PRX_BIND=%s\n' "\${PRX_BIND:-}"
+  ;;
 esac
 WEOF
 chmod +x "$T/wstub"
@@ -384,6 +390,37 @@ for f in "${TMPDIR:-/tmp}"/.prx-watch.* /tmp/.prx-watch.* "$HOME/.local/share/pr
   if [ -e "$f" ]; then leftover_fifo=1; fi
 done
 [ "$leftover_fifo" -eq 0 ] && ok "watcher: no leftover FIFO artifacts" || fail "watcher: leftover FIFO artifacts found"
+
+serr="$(PRX_QEMU="$T/wstub" "$PRX" login tw -- stderr 2>&1 >/dev/null)"
+echo "$serr" | grep -qx "guest-stderr-ok" && ok "watcher: guest stderr preserved (no permanent fd 2 redirect)" || fail "watcher: guest stderr lost ($serr)"
+
+# file bind creates regular file (not dir) and resolves host symlinks
+echo "fbind" > "$T/hostfile"
+ln -s "$T/hostfile" "$T/hostlink"
+real_hostfile="$(readlink -f "$T/hostfile")"
+fbind_env="$(PRX_QEMU="$T/wstub" "$PRX" login tw -b "$T/hostfile:/etc/testfile" -b "$T/hostlink:/etc/testlink" -- env)"
+[ -f "$HOME/.local/share/prx/rootfs/tw/etc/testfile" ] && [ ! -d "$HOME/.local/share/prx/rootfs/tw/etc/testfile" ] && ok "file bind creates regular file in rootfs" || fail "file bind did not create regular file"
+echo "$fbind_env" | grep -q "/etc/testlink=$real_hostfile" && ok "bind resolves host symlink via readlink -f" || fail "bind did not resolve host symlink ($fbind_env)"
+
+# PRX_OPEN_AUTO auto-bind, deduplication, and opt-out
+if command -v python3 >/dev/null 2>&1; then
+  mkdir -p "$T/open"
+  python3 -c "import socket, sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()" "$T/open/socket"
+  if [ -S "$T/open/socket" ]; then
+    open_env="$(PRX_OPEN_SOCK_DIR="$T/open" PRX_QEMU="$T/wstub" "$PRX" login tw -- env)"
+    echo "$open_env" | grep -q "/tmp/prx-open=$T/open" && echo "$open_env" | grep -q "/tmp/xdg/prx-open=$T/open" && ok "PRX_OPEN_AUTO binds /tmp/prx-open and /tmp/xdg/prx-open" || fail "PRX_OPEN_AUTO missing bind ($open_env)"
+    open_dedup="$(PRX_OPEN_SOCK_DIR="$T/open" PRX_QEMU="$T/wstub" "$PRX" login tw -b "$T/open:/tmp/prx-open" -- env)"
+    cnt_open="$(echo "$open_dedup" | grep -o '/tmp/prx-open=' | wc -l)"
+    [ "$cnt_open" -eq 1 ] && echo "$open_dedup" | grep -q "/tmp/xdg/prx-open=$T/open" && ok "PRX_OPEN_AUTO deduplicates existing /tmp/prx-open bind" || fail "PRX_OPEN_AUTO dedup failed ($open_dedup)"
+    open_off="$(PRX_OPEN_AUTO=0 PRX_OPEN_SOCK_DIR="$T/open" PRX_QEMU="$T/wstub" "$PRX" login tw -- env)"
+    if echo "$open_off" | grep -q "/tmp/prx-open"; then fail "PRX_OPEN_AUTO=0 still bound socket ($open_off)"; else ok "PRX_OPEN_AUTO=0 disables auto-bind"; fi
+  fi
+fi
+
+# PRX_PROOT error handling for nonexistent executable
+if PRX_PROOT="$T/no-such-proot" "$PRX" login t1 -- true 2>"$T/err"; then fail "nonexistent PRX_PROOT accepted"; fi
+grep -q "PRX_PROOT executable not found" "$T/err" && ok "PRX_PROOT rejects nonexistent executable" || fail "PRX_PROOT rejects nonexistent executable"
+
 "$PRX" remove tw >/dev/null 2>&1
 fi
 

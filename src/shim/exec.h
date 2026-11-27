@@ -24,7 +24,7 @@ static char*acat(struct ar*a, const char*k, const char*v) {
     return d;
 }
 static int is_ours(const char*e) {
-    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_SESSION") || envmatch(e, "PRX_PROOT") || envmatch(e, "PRX_PROOT_TMP") || envmatch(e, "PRX_PROOT_FORCE") || envmatch(e, "PRX_PROOT_SKIP");
+    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_TRACE") || envmatch(e, "PRX_SESSION") || envmatch(e, "PRX_PROOT") || envmatch(e, "PRX_PROOT_TMP") || envmatch(e, "PRX_PROOT_FORCE") || envmatch(e, "PRX_PROOT_SKIP") || envmatch(e, "PRX_PROOT_FLAGS");
 }
 #if defined(__i386__)
 /* ELF32 (the only class an i386 guest can run) */
@@ -42,6 +42,7 @@ static int is_ours(const char*e) {
 #define PH_VADDR(p) ((u64)*(const u32*)((p)+8))
 #define PH_FILESZ(p) ((u64)*(const u32*)((p)+16))
 #define PH_FLAGS(p) (*(const u32*)((p)+24))
+#define PH_ALIGN(p) ((u64)*(const u32*)((p)+28))
 #define SH_OFF(s) ((u64)*(const u32*)((s)+16))
 #define SH_SZ(s) ((u64)*(const u32*)((s)+20))
 #define DYN_SZ 8
@@ -62,6 +63,7 @@ static int is_ours(const char*e) {
 #define PH_OFF(p) (*(const u64*)((p)+8))
 #define PH_VADDR(p) (*(const u64*)((p)+16))
 #define PH_FILESZ(p) (*(const u64*)((p)+32))
+#define PH_ALIGN(p) (*(const u64*)((p)+48))
 #define SH_OFF(s) (*(const u64*)((s)+24))
 #define SH_SZ(s) (*(const u64*)((s)+32))
 #define DYN_SZ 16
@@ -182,10 +184,31 @@ static void exec_cred_prepare(const char*h) {
     g_pcr[C_SG] = g_pcr[C_FG] = g_pcr[C_EG];
     g_pcr_ok = 1;
 }
+static const char*env_get(char*const envp[], const char*key) {
+    if (!envp) return NULL;
+    size_t kl = strlen(key);
+    for (int i = 0; envp[i]; i++) {
+        if (strncmp(envp[i], key, kl) == 0 && envp[i][kl] == '=') return envp[i]+kl+1;
+    }
+    return NULL;
+}
+static const char*eff_proot_val(char*const envp[]) {
+    const char*ep = env_get(envp, "PRX_PROOT");
+    if (ep) {
+        if (ep[0] == 0 || (ep[0] == '0' && ep[1] == 0)) return "";
+        if (ep[0] == '1' && ep[1] == 0) return g_proot;
+        return ep;
+    }
+    return g_proot;
+}
+static const char*eff_str_val(char*const envp[], const char*key, const char*fallback) {
+    const char*v = env_get(envp, key);
+    return v ? v : fallback;
+}
 static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_exe) {
     int n = 0;
     while (envp && envp[n]) n++;
-    char**ne = am(a, (size_t)(n+32)*sizeof (char*));
+    char**ne = am(a, (size_t)(n+40)*sizeof (char*));
     if (!ne) return NULL;
     int k = 0;
     const char*user_preload = NULL;
@@ -218,11 +241,18 @@ static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_ex
         if (g_loader[0]) ne[k++] = acat(a, "PRX_LOADER=", g_loader);
         if (g_noargv0) ne[k++] = acat(a, "PRX_NO_ARGV0=", "1");
         if (!g_seccomp) ne[k++] = acat(a, "PRX_SECCOMP=", "0");
+        if (g_trace) ne[k++] = acat(a, "PRX_TRACE=", "1");
         if (g_qemu[0]) ne[k++] = acat(a, "PRX_QEMU=", g_qemu);
-        if (g_proot[0]) ne[k++] = acat(a, "PRX_PROOT=", g_proot);
-        if (g_proot_tmp[0]) ne[k++] = acat(a, "PRX_PROOT_TMP=", g_proot_tmp);
-        if (g_proot_force[0]) ne[k++] = acat(a, "PRX_PROOT_FORCE=", g_proot_force);
-        if (g_proot_skip[0]) ne[k++] = acat(a, "PRX_PROOT_SKIP=", g_proot_skip);
+        {
+            const char*ep = eff_proot_val(envp);
+            const char*ef = eff_str_val(envp, "PRX_PROOT_FORCE", g_proot_force);
+            const char*es = eff_str_val(envp, "PRX_PROOT_SKIP", g_proot_skip);
+            if (ep[0]) ne[k++] = acat(a, "PRX_PROOT=", ep);
+            if (g_proot_tmp[0]) ne[k++] = acat(a, "PRX_PROOT_TMP=", g_proot_tmp);
+            if (ef[0]) ne[k++] = acat(a, "PRX_PROOT_FORCE=", ef);
+            if (es[0]) ne[k++] = acat(a, "PRX_PROOT_SKIP=", es);
+            if (g_proot_flags[0]) ne[k++] = acat(a, "PRX_PROOT_FLAGS=", g_proot_flags);
+        }
         int has = 0;
         for (int i = 0; i<n; i++) if (envmatch(envp[i], "GLIBC_TUNABLES")) has = 1;
         if (!has && SECCOMP_ON()) ne[k++] = acat(a, "GLIBC_TUNABLES=", "glibc.pthread.rseq=0");
@@ -256,20 +286,36 @@ static int is_go_elf(int fd, const u8*hd, const u8*ph, unsigned phes, unsigned p
         if (*(const u32*) p != 4) continue;
         u64 fs = PH_FILESZ(p);
         if (fs<12) continue;
-        u8 nb[4096];
-        long nn = pread_(fd, nb, (long)(fs>sizeof nb ? sizeof nb : fs), PH_OFF(p));
+        u8 nbuf[4096];
+        u8*nheap = NULL;
+        u8*nb = nbuf;
+        u64 rsz = fs>65536 ? 65536 : fs;
+        if (rsz>sizeof nbuf) {
+            nheap = malloc((size_t) rsz);
+            if (nheap) nb = nheap;
+            else rsz = sizeof nbuf;
+        }
+        long nn = pread_(fd, nb, (long) rsz, PH_OFF(p));
+        u64 align = (ELF_CLASS == 2 && PH_ALIGN(p) == 8) ? 8ULL : 4ULL;
+        u64 mask = align-1;
         long pos = 0;
+        int hit = 0;
         while (pos+12 <= nn) {
             u32 namesz = *(const u32*)(nb+pos);
             u32 descsz = *(const u32*)(nb+pos+4);
             u32 ntype = *(const u32*)(nb+pos+8);
             pos += 12;
             if (namesz>(u32)(nn-pos)) break;
-            if (ntype == 4 && ((namesz == 4 && memcmp(nb+pos, "Go\0\0", 4) == 0) || (namesz == 3 && memcmp(nb+pos, "Go\0", 3) == 0))) return 1;
-            u64 step = (((u64)namesz+3)&~3ULL)+(((u64)descsz+3)&~3ULL);
+            if (ntype == 4 && ((namesz == 4 && memcmp(nb+pos, "Go\0\0", 4) == 0) || (namesz == 3 && memcmp(nb+pos, "Go\0", 3) == 0))) {
+                hit = 1;
+                break;
+            }
+            u64 step = (((u64) namesz+mask)&~mask)+(((u64) descsz+mask)&~mask);
             if (step>(u64)(nn-pos)) break;
             pos += (long) step;
         }
+        if (nheap) free(nheap);
+        if (hit) return 1;
     }
     u64 shoff = EH_SHOFF(hd);
     unsigned shes = EH_SHES(hd), shn = EH_SHN(hd), shstr = EH_SHSTR(hd);
@@ -277,7 +323,7 @@ static int is_go_elf(int fd, const u8*hd, const u8*ph, unsigned phes, unsigned p
         u8 sh[128];
         if (pread_(fd, sh, (long) shes, shoff+(u64) shstr*shes) == (long) shes) {
             u64 so = SH_OFF(sh), ss = SH_SZ(sh);
-            if (ss>10 && ss <= 65536) {
+            if (ss>10 && ss <= 524288) {
                 u8 sbuf[4096];
                 u8*heap = NULL;
                 u8*sb = sbuf;
@@ -309,17 +355,66 @@ static int is_go_elf(int fd, const u8*hd, const u8*ph, unsigned phes, unsigned p
         for (unsigned i = 0; i<phn; i++) {
             const u8*p = ph+phes*i;
             if (*(const u32*) p == 1 && (PH_FLAGS(p)&2) && PH_FILESZ(p) >= 14) {
-                u8 mb[16];
-                if (pread_(fd, mb, 16, PH_OFF(p)) >= 14 && memcmp(mb, "\xff Go buildinf:", 14) == 0) return 1;
+                u64 fsz = PH_FILESZ(p), foff = PH_OFF(p);
+                u64 max_scan = fsz>262144 ? 262144 : fsz;
+                u8 cb[4096];
+                for (u64 off = 0; off<max_scan; ) {
+                    u64 want = max_scan-off;
+                    if (want>sizeof cb) want = sizeof cb;
+                    long cn = pread_(fd, cb, (long) want, foff+off);
+                    if (cn<14) break;
+                    for (long j = 0; j <= cn-14; j++) {
+                        if (cb[j] == 0xff && memcmp(cb+j, "\xff Go buildinf:", 14) == 0) return 1;
+                    }
+                    if (off+(u64) cn >= max_scan || (u64) cn<sizeof cb) break;
+                    off += (u64) cn-15;
+                }
             }
         }
     }
     return 0;
 }
-static int proot_list_match(const char*list, const char*gp) {
+static const char*base_of(const char*s) {
+    const char*bn = s;
+    for (const char*p = s; *p; p++) if (*p == '/') bn = p+1;
+    return bn;
+}
+static size_t norm_abs_path(const char*in, size_t ilen, char*out, size_t cap) {
+    if (!cap) return 0;
+    size_t rl = 1;
+    out[0] = '/';
+    out[1] = 0;
+    size_t i = 0;
+    while (i<ilen) {
+        while (i<ilen && in[i] == '/') i++;
+        if (i >= ilen) break;
+        size_t s = i;
+        while (i<ilen && in[i] != '/') i++;
+        size_t cl = i-s;
+        if (cl == 1 && in[s] == '.') continue;
+        if (cl == 2 && in[s] == '.' && in[s+1] == '.') {
+            if (rl>1) {
+                size_t j = rl-1;
+                while (out[j] != '/') j--;
+                rl = j ? j : 1;
+                out[rl] = 0;
+            }
+            continue;
+        }
+        if (rl+(rl>1 ? 1 : 0)+cl >= cap) return 0;
+        if (rl>1) out[rl++] = '/';
+        memcpy(out+rl, in+s, cl);
+        rl += cl;
+        out[rl] = 0;
+    }
+    return rl;
+}
+static int proot_list_match_one(const char*list, const char*gp) {
     if (!list || !list[0] || !gp || !gp[0]) return 0;
-    const char*bn = gp;
-    for (const char*s = gp; *s; s++) if (*s == '/') bn = s+1;
+    char gnorm[PM];
+    size_t gnl = 0;
+    if (gp[0] == '/') gnl = norm_abs_path(gp, strlen(gp), gnorm, sizeof gnorm);
+    const char*bn = base_of(gp);
     size_t gl = strlen(gp), bl = strlen(bn);
     const char*q = list;
     while (*q) {
@@ -328,7 +423,13 @@ static int proot_list_match(const char*list, const char*gp) {
         size_t tl = (size_t)(e-q);
         if (tl) {
             if (q[0] == '/') {
-                if (tl == gl && memcmp(gp, q, tl) == 0) return 1;
+                char tnorm[PM];
+                size_t tnl = norm_abs_path(q, tl, tnorm, sizeof tnorm);
+                if (gnl && tnl) {
+                    if (tnl == gnl && memcmp(gnorm, tnorm, tnl) == 0) return 1;
+                } else if (tl == gl && memcmp(gp, q, tl) == 0) {
+                    return 1;
+                }
             } else {
                 if (tl == bl && memcmp(bn, q, tl) == 0) return 1;
             }
@@ -337,8 +438,89 @@ static int proot_list_match(const char*list, const char*gp) {
     }
     return 0;
 }
+static int proot_list_match(const char*list, const char*gp, const char*h) {
+    if (!list || !list[0]) return 0;
+    if (proot_list_match_one(list, gp)) return 1;
+    if (h && h[0]) {
+        char rbuf[PM];
+        const char*gp_real = NULL;
+        if (hasroot(h)) {
+            gp_real = h+g_rl;
+            if (!*gp_real) gp_real = "/";
+        } else {
+            gp_real = rev_bind(h, rbuf);
+            if (!gp_real) gp_real = h;
+        }
+        if (gp_real && strcmp(gp_real, gp) != 0 && proot_list_match_one(list, gp_real)) return 1;
+    }
+    return 0;
+}
 static int val_has_root(const char*v) {
-    return g_rl && v && strncmp(v, g_root, g_rl) == 0 && (v[g_rl] == 0 || v[g_rl] == '/' || v[g_rl] == ':');
+    if (!g_rl || !v) return 0;
+    const char*q = v;
+    while (*q) {
+        const char*e = q;
+        while (*e && *e != ':') e++;
+        size_t sl = (size_t)(e-q);
+        if (sl >= g_rl && memcmp(q, g_root, g_rl) == 0 && (sl == g_rl || q[g_rl] == '/')) return 1;
+        q = *e ? e+1 : e;
+    }
+    return 0;
+}
+static char*strip_root_segs(struct ar*a, const char*v) {
+    size_t vl = strlen(v);
+    char*o = am(a, vl+1);
+    if (!o) return NULL;
+    size_t k = 0;
+    const char*q = v;
+    while (*q) {
+        const char*e = q;
+        while (*e && *e != ':') e++;
+        size_t sl = (size_t)(e-q);
+        int is_r = (g_rl && sl >= g_rl && memcmp(q, g_root, g_rl) == 0 && (sl == g_rl || q[g_rl] == '/'));
+        if (sl && !is_r) {
+            if (k) o[k++] = ':';
+            memcpy(o+k, q, sl);
+            k += sl;
+        }
+        q = *e ? e+1 : e;
+    }
+    o[k] = 0;
+    return o;
+}
+static int in_colon_list(const char*list, const char*seg, size_t sl) {
+    if (!list || !list[0]) return 0;
+    const char*q = list;
+    while (*q) {
+        const char*e = q;
+        while (*e && *e != ':') e++;
+        if ((size_t)(e-q) == sl && memcmp(q, seg, sl) == 0) return 1;
+        q = *e ? e+1 : e;
+    }
+    return 0;
+}
+static char*extract_guest_ldlp(struct ar*a, char*const envp[]) {
+    const char*v = env_get(envp, "LD_LIBRARY_PATH");
+    if (!v || !v[0]) return NULL;
+    size_t vl = strlen(v);
+    char*o = am(a, vl+1);
+    if (!o) return NULL;
+    size_t k = 0;
+    const char*q = v;
+    while (*q) {
+        const char*e = q;
+        while (*e && *e != ':') e++;
+        size_t sl = (size_t)(e-q);
+        int is_r = (g_rl && sl >= g_rl && memcmp(q, g_root, g_rl) == 0 && (sl == g_rl || q[g_rl] == '/'));
+        if (sl && !is_r && !in_colon_list(g_libpath, q, sl)) {
+            if (k) o[k++] = ':';
+            memcpy(o+k, q, sl);
+            k += sl;
+        }
+        q = *e ? e+1 : e;
+    }
+    o[k] = 0;
+    return k ? o : NULL;
 }
 static char**mkenv_proot(struct ar*a, char*const envp[]) {
     int n = 0;
@@ -349,12 +531,28 @@ static char**mkenv_proot(struct ar*a, char*const envp[]) {
     for (int i = 0; i<n; i++) {
         const char*e = envp[i];
         if (is_ours(e) || envmatch(e, "LD_LIBRARY_PATH")) continue;
-        if (envmatch(e, "GCONV_PATH") && val_has_root(e+11)) continue;
-        if (envmatch(e, "LOCPATH") && val_has_root(e+8)) continue;
-        if (envmatch(e, "TZDIR") && val_has_root(e+6)) continue;
+        if (envmatch(e, "GCONV_PATH") && val_has_root(e+11)) {
+            char*s = strip_root_segs(a, e+11);
+            if (!s) return NULL;
+            if (s[0]) ne[k++] = acat(a, "GCONV_PATH=", s);
+            continue;
+        }
+        if (envmatch(e, "LOCPATH") && val_has_root(e+8)) {
+            char*s = strip_root_segs(a, e+8);
+            if (!s) return NULL;
+            if (s[0]) ne[k++] = acat(a, "LOCPATH=", s);
+            continue;
+        }
+        if (envmatch(e, "TZDIR") && val_has_root(e+6)) {
+            char*s = strip_root_segs(a, e+6);
+            if (!s) return NULL;
+            if (s[0]) ne[k++] = acat(a, "TZDIR=", s);
+            continue;
+        }
         if (envmatch(e, "TZ") && e[3] == ':' && val_has_root(e+4)) continue;
         if (envmatch(e, "PROOT_TMP_DIR")) {
-            if (!e[14]) continue;
+            if (g_proot_tmp[0]) continue;
+            if (!e[14] || SC3(N_faccessat, AT_FDCWD, e+14, 2) != 0) continue;
             has_ptmp = 1;
         }
         ne[k++] = envp[i];
@@ -365,16 +563,88 @@ static char**mkenv_proot(struct ar*a, char*const envp[]) {
     for (int i = 0; i<k; i++) if (!ne[i]) return NULL;
     return ne;
 }
-static char**build_proot_argv(struct ar*a, const char*gp, char*const av[], int argc) {
-    char**nv = am(a, (size_t)(argc+2*g_nb+16)*sizeof (char*));
+static char*u32_to_str(char*dst, u32 v) {
+    char tmp[16];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0'+(v%10));
+        v /= 10;
+    } while (v);
+    while (n) *dst++ = tmp[--n];
+    *dst = 0;
+    return dst;
+}
+static const char*guest_exec_exists(const char*p1, const char*p2) {
+    const char*cands[2] = {p1, p2};
+    for (int i = 0; i<2; i++) {
+        if (!cands[i]) continue;
+        char hb[PM];
+        const char*h;
+        if (tr(AT_FDCWD, cands[i], hb, 1, &h) == 0 && SC3(N_faccessat, AT_FDCWD, h, X_OK) == 0) {
+            return cands[i];
+        }
+    }
+    return NULL;
+}
+static char**build_proot_argv(struct ar*a, const char*proot_bin, const char*gp, char*const av[], int argc, const char*guest_ldlp, const char*cwd_override) {
+    char**nv = am(a, (size_t)(argc+2*g_nb+64)*sizeof (char*));
     if (!nv) return NULL;
     int k = 0;
-    nv[k++] = g_proot;
+    nv[k++] = (char*) proot_bin;
     nv[k++] = "-r";
     nv[k++] = g_root;
-    nv[k++] = "--link2symlink";
-    if (g_fake || (g_user && (g_pcr_ok ? g_pcr[C_EU] : g_cr[C_EU]) == 0)) nv[k++] = "-0";
-    for (int i = 0; i<g_nb; i++) {
+    {
+        const char*q = g_proot_flags;
+        int nf = 0;
+        while (*q && nf<16) {
+            while (*q == ' ') q++;
+            if (!*q) break;
+            const char*e = q;
+            while (*e && *e != ' ') e++;
+            size_t fl = (size_t)(e-q);
+            char*f = am(a, fl+1);
+            if (!f) return NULL;
+            memcpy(f, q, fl);
+            f[fl] = 0;
+            nv[k++] = f;
+            nf++;
+            q = e;
+        }
+    }
+    if (g_fake) {
+        nv[k++] = "-0";
+    } else if (g_user) {
+        u32 eu = g_pcr_ok ? g_pcr[C_EU] : g_cr[C_EU];
+        u32 eg = g_pcr_ok ? g_pcr[C_EG] : g_cr[C_EG];
+        if (eu == 0 && eg == 0) {
+            nv[k++] = "-0";
+        } else if (eu != g_ruid || eg != g_rgid) {
+            char*idbuf = am(a, 32);
+            if (!idbuf) return NULL;
+            char*p = u32_to_str(idbuf, eu);
+            *p++ = ':';
+            u32_to_str(p, eg);
+            nv[k++] = "-i";
+            nv[k++] = idbuf;
+        }
+    }
+    /* Pass 1: user binds first (sub-binds before /proc or /sys) with '!' no-dereference */
+    for (int i = g_builtin_nb; i<g_nb; i++) {
+        char st[256];
+        if (SC4(N_newfstatat, AT_FDCWD, g_bhost[i], st, 0) != 0) continue;
+        size_t hl = g_bhlen[i], gl = g_bindlen[i];
+        char*b = am(a, hl+1+gl+2);
+        if (!b) return NULL;
+        memcpy(b, g_bhost[i], hl);
+        b[hl] = ':';
+        memcpy(b+hl+1, g_bind[i], gl);
+        b[hl+1+gl] = '!';
+        b[hl+1+gl+1] = 0;
+        nv[k++] = "-b";
+        nv[k++] = b;
+    }
+    /* Pass 2: built-in binds (no '!', preserving /dev/ptmx -> /dev/pts/ptmx) */
+    for (int i = 0; i<g_builtin_nb; i++) {
         if (g_bid[i] && (strcmp(g_bhost[i], "/dev/fd") == 0 ||
                          strcmp(g_bhost[i], "/dev/stdin") == 0 ||
                          strcmp(g_bhost[i], "/dev/stdout") == 0 ||
@@ -396,29 +666,77 @@ static char**build_proot_argv(struct ar*a, const char*gp, char*const av[], int a
     }
     char cwd[PM], rbuf[PM];
     const char*gcwd = "/";
-    long cn = sc(N_getcwd, (long) cwd, PM, 0, 0, 0, 0);
-    if (cn>0) {
-        const char*rb;
-        int ib;
-        if (hasroot(cwd)) {
-            gcwd = cwd+g_rl;
-            if (!*gcwd) gcwd = "/";
-        } else if ((rb = rev_bind(cwd, rbuf)) != NULL) {
-            gcwd = rb;
-        } else if ((ib = in_bind(cwd)) && g_bid[ib-1]) {
-            gcwd = cwd;
+    if (cwd_override && cwd_override[0]) {
+        gcwd = cwd_override;
+    } else {
+        long cn = sc(N_getcwd, (long) cwd, PM, 0, 0, 0, 0);
+        if (cn>0) {
+            if (hasroot(cwd)) {
+                gcwd = cwd+g_rl;
+                if (!*gcwd) gcwd = "/";
+            } else {
+                int best = -1;
+                size_t best_hl = 0;
+                for (int i = 0; i<g_nb; i++) {
+                    size_t hl = g_bhlen[i];
+                    if (strncmp(cwd, g_bhost[i], hl) == 0 && (cwd[hl] == 0 || cwd[hl] == '/')) {
+                        if (hl>best_hl || (hl == best_hl && i >= g_builtin_nb && best<g_builtin_nb)) {
+                            best = i;
+                            best_hl = hl;
+                        }
+                    }
+                }
+                if (best >= 0) {
+                    size_t gl = g_bindlen[best], rl = strlen(cwd+best_hl);
+                    if (gl+rl<PM) {
+                        memcpy(rbuf, g_bind[best], gl);
+                        memcpy(rbuf+gl, cwd+best_hl, rl+1);
+                        gcwd = rbuf;
+                    }
+                }
+            }
         }
     }
     char*wcopy = acat(a, gcwd, "");
     if (!wcopy) return NULL;
     nv[k++] = "-w";
     nv[k++] = wcopy;
-    nv[k++] = (char*) gp;
-    for (int j = 1; j<argc; j++) nv[k++] = av[j];
+    if (guest_ldlp && guest_ldlp[0]) {
+        const char*env_gp = guest_exec_exists("/usr/bin/env", "/bin/env");
+        if (env_gp) {
+            nv[k++] = (char*) env_gp;
+            nv[k++] = acat(a, "LD_LIBRARY_PATH=", guest_ldlp);
+        }
+    }
+    int need_a0 = (av[0] && av[0][0]) && (av[0][0] == '-' || strcmp(base_of(av[0]), base_of(gp)) != 0);
+    if (need_a0) {
+        const char*bash_gp = guest_exec_exists("/bin/bash", "/usr/bin/bash");
+        if (bash_gp) {
+            nv[k++] = (char*) bash_gp;
+            nv[k++] = "-c";
+            nv[k++] = "a=\"$1\";p=\"$2\";shift 2;exec -a \"$a\" \"$p\" \"$@\"";
+            nv[k++] = "_";
+            nv[k++] = av[0];
+            nv[k++] = (char*) gp;
+            for (int j = 1; j<argc; j++) nv[k++] = av[j];
+        } else {
+            nv[k++] = (char*) gp;
+            for (int j = 1; j<argc; j++) nv[k++] = av[j];
+        }
+    } else {
+        nv[k++] = (char*) gp;
+        for (int j = 1; j<argc; j++) nv[k++] = av[j];
+    }
     nv[k] = NULL;
+    for (int i = 0; i<k; i++) if (!nv[i]) return NULL;
     return nv;
 }
-static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const envp[], const char**op, char***oa, char***oe) {
+static int is_user_id_bind(const char*p) {
+    if (!p || p[0] != '/') return 0;
+    int bi = in_bind(p);
+    return bi>g_builtin_nb && g_bid[bi-1];
+}
+static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const envp[], const char**op, char***oa, char***oe, const char*cwd_override) {
     int argc = 0;
     while (argv && argv[argc]) argc++;
     char**av = am(a, (size_t)(argc+8)*sizeof (char*));
@@ -443,18 +761,40 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
         gp = g_self_exe;
         if (argc>0 && is_proc_exe(av[0])) av[0] = (char*) g_self_exe;
     } else if (gp[0] != '/') {
-        if (mkabs(AT_FDCWD, gp, gpath) == 0) gp = gpath;
+        if (mkabs(AT_FDCWD, gp, gpath) == 0) {
+            gp = gpath;
+        } else {
+            char cwd[PM];
+            long cn = sc(N_getcwd, (long) cwd, PM, 0, 0, 0, 0);
+            if (cn>0 && is_user_id_bind(cwd)) {
+                size_t cl = strlen(cwd), pl = strlen(gp);
+                if (cl+1+pl<PM) {
+                    memcpy(gpath, cwd, cl);
+                    if (gpath[cl-1] != '/') gpath[cl++] = '/';
+                    memcpy(gpath+cl, gp, pl+1);
+                    gp = gpath;
+                }
+            }
+        }
     }
+    const char*eff_proot = eff_proot_val(envp);
+    const char*eff_force = eff_str_val(envp, "PRX_PROOT_FORCE", g_proot_force);
+    const char*eff_skip = eff_str_val(envp, "PRX_PROOT_SKIP", g_proot_skip);
+    int proot_active = (eff_proot[0] && !g_qemu[0] && !proot_list_match(eff_skip, gp, NULL));
     for (int depth = 0; depth<6; depth++) {
         char*hb = am(a, PM);
         const char*h;
+        int from_user_id = 0;
         if (!hb) return (int) fail(ENOMEM);
         if (tr(AT_FDCWD, gp, hb, 1, &h)<0) return-1;
         if (h == gp) {
-            *op = h;
-            *oa = av;
-            *oe = mkenv(a, envp, 1, gp);
-            return*oe ? 0 : (int) fail(ENOMEM);
+            if (!is_user_id_bind(gp)) {
+                *op = h;
+                *oa = av;
+                *oe = mkenv(a, envp, 1, gp);
+                return*oe ? 0 : (int) fail(ENOMEM);
+            }
+            from_user_id = 1;
         }
         long r = SC3(N_faccessat, AT_FDCWD, h, 1);
         if (r<0) return (int) ret(r);
@@ -512,32 +852,47 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
         char rpbuf[1024];
         int have = 0, is_go = 0;
         rpbuf[0] = 0;
-        if (phes >= ELF_PHMIN && phes <= 64 && phn && phn <= 40) {
-            u8 ph[64*40];
-            long pn = pread_(fd, ph, (long)(phes*phn), phoff);
-            if (pn >= (long)(phes*phn)) elf_runpath((int) fd, ph, phes, phn, rpbuf, sizeof rpbuf);
-            for (unsigned i = 0; pn >= (long)(phes*(i+1)) && i<phn; i++) {
-                u8*p = ph+phes*i;
-                if (*(u32*) p == 3) {
-                    u64 off = PH_OFF(p), sz = PH_FILESZ(p);
-                    if (sz>0 && sz<sizeof interp) {
-                        long rn = pread_(fd, interp, (long) sz, off);
-                        if (rn>0) {
-                            interp[sz] = 0;
-                            have = 1;
+        if (phes >= ELF_PHMIN && phes <= 64 && phn && phn <= 2048) {
+            u8 ph_stack[64*40];
+            u8*ph_heap = NULL;
+            u8*ph = ph_stack;
+            if (phn>40) {
+                ph_heap = malloc((size_t) phes*phn);
+                if (ph_heap) ph = ph_heap;
+            }
+            if (phn <= 40 || ph_heap) {
+                long pn = pread_(fd, ph, (long)(phes*phn), phoff);
+                if (pn >= (long)(phes*phn)) elf_runpath((int) fd, ph, phes, phn, rpbuf, sizeof rpbuf);
+                for (unsigned i = 0; pn >= (long)(phes*(i+1)) && i<phn; i++) {
+                    u8*p = ph+phes*i;
+                    if (*(u32*) p == 3) {
+                        u64 off = PH_OFF(p), sz = PH_FILESZ(p);
+                        if (sz>0 && sz<sizeof interp) {
+                            long rn = pread_(fd, interp, (long) sz, off);
+                            if (rn>0) {
+                                interp[rn] = 0;
+                                have = 1;
+                            }
                         }
+                        break;
                     }
-                    break;
+                }
+                if (have && pn >= (long)(phes*phn) && eff_proot[0] && !g_qemu[0] && !proot_list_match(eff_skip, gp, h)) {
+                    is_go = is_go_elf((int) fd, hd, ph, phes, phn);
                 }
             }
-            if (have && pn >= (long)(phes*phn) && g_proot[0] && !g_qemu[0] && !proot_list_match(g_proot_skip, gp)) {
-                is_go = is_go_elf((int) fd, hd, ph, phes, phn);
-            }
+            if (ph_heap) free(ph_heap);
         }
         sc(N_close, fd, 0, 0, 0, 0, 0);
-        if (!have && g_rl) {
-            const char*bn = gp;
-            for (const char*q = gp; *q; q++) if (*q == '/') bn = q+1;
+        if (from_user_id && have && (strcmp(interp, "/system/bin/linker64") == 0 || strcmp(interp, "/system/bin/linker") == 0) && !proot_list_match(eff_force, gp, h)) {
+            *op = h;
+            *oa = av;
+            *oe = mkenv(a, envp, 1, gp);
+            return*oe ? 0 : (int) fail(ENOMEM);
+        }
+        proot_active = (eff_proot[0] && !g_qemu[0] && !proot_list_match(eff_skip, gp, h));
+        if (!have && g_rl && !proot_active) {
+            const char*bn = base_of(gp);
             if (strcmp(bn, "ldconfig") == 0 || strcmp(bn, "ldconfig.real") == 0) {
                 char**nv = am(a, 2*sizeof (char*));
                 if (!nv) return (int) fail(ENOMEM);
@@ -549,12 +904,12 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
                 continue;
             }
         }
-        if (g_proot[0] && !g_qemu[0] && !proot_list_match(g_proot_skip, gp) &&
-            (!have || is_go || proot_list_match(g_proot_force, gp))) {
+        if (proot_active && (!have || is_go || proot_list_match(eff_force, gp, h))) {
             exec_cred_prepare(h);
-            char**pv = build_proot_argv(a, gp, av, argc);
+            const char*guest_ldlp = extract_guest_ldlp(a, envp);
+            char**pv = build_proot_argv(a, eff_proot, gp, av, argc, guest_ldlp, cwd_override);
             if (!pv) return (int) fail(ENOMEM);
-            *op = g_proot;
+            *op = eff_proot;
             *oa = pv;
             *oe = mkenv_proot(a, envp);
             return*oe ? 0 : (int) fail(ENOMEM);
@@ -584,6 +939,12 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
         const char*lh;
         if (!lb) return (int) fail(ENOMEM);
         if (tr(AT_FDCWD, interp, lb, 1, &lh)<0) return-1;
+        if (from_user_id && SC3(N_faccessat, AT_FDCWD, lh, 0) != 0) {
+            *op = h;
+            *oa = av;
+            *oe = mkenv(a, envp, 1, gp);
+            return*oe ? 0 : (int) fail(ENOMEM);
+        }
         char**nv = am(a, (size_t)(argc+8)*sizeof (char*));
         if (!nv) return (int) fail(ENOMEM);
         int k = 0;
@@ -612,7 +973,7 @@ static int do_execve(const char*path, char*const argv[], char*const envp[]) {
     a.n = 0;
     const char*p;
     char**av, **ev;
-    if (prep_exec(&a, path, argv, envp, &p, &av, &ev)<0) {
+    if (prep_exec(&a, path, argv, envp, &p, &av, &ev, NULL)<0) {
         afree(&a);
         return-1;
     }
@@ -662,6 +1023,9 @@ EXP int execveat(int dirfd, const char*pathname, char*const argv[], char*const e
         return (int) fail(ENAMETOOLONG);
     }
     return (int) fail(ENOENT);
+}
+EXP int fexecve(int fd, char*const argv[], char*const envp[]) {
+    return execveat(fd, "", argv, envp, AT_EMPTY_PATH);
 }
 EXP int execv(const char*p, char*const a[]) {
     return do_execve(p, a, environ);
@@ -780,6 +1144,143 @@ EXP int execle(const char*path, const char*a0, ...) {
     free(v);
     return r;
 }
+#define MAX_SPAWN_FA 32
+struct prx_spawn_fa {
+    const void*fa;
+    char cwd[PM];
+};
+static struct prx_spawn_fa g_sfa[MAX_SPAWN_FA];
+static volatile int g_sfa_lk;
+static void sfa_lk(void) {
+#if defined(__aarch64__)
+    unsigned int tmp, res;
+    __asm__ volatile(
+        "1: ldaxr %w0, [%2]\n"
+        "   cbnz  %w0, 1b\n"
+        "   mov   %w0, #1\n"
+        "   stxr  %w1, %w0, [%2]\n"
+        "   cbnz  %w1, 1b\n"
+        : "=&r"(tmp), "=&r"(res) : "r"(&g_sfa_lk) : "memory");
+#else
+    while (__atomic_exchange_n(&g_sfa_lk, 1, __ATOMIC_ACQUIRE)) {}
+#endif
+}
+static void sfa_unlk(void) {
+    __atomic_store_n(&g_sfa_lk, 0, __ATOMIC_RELEASE);
+}
+static void sfa_clear(const void*fa) {
+    if (!fa) return;
+    sfa_lk();
+    for (int i = 0; i<MAX_SPAWN_FA; i++) {
+        if (g_sfa[i].fa == fa) g_sfa[i].fa = NULL;
+    }
+    sfa_unlk();
+}
+static void sfa_set(const void*fa, const char*gcwd) {
+    if (!fa || !gcwd || !gcwd[0]) return;
+    size_t l = strlen(gcwd);
+    if (l >= PM) return;
+    sfa_lk();
+    int free_i = -1;
+    for (int i = 0; i<MAX_SPAWN_FA; i++) {
+        if (g_sfa[i].fa == fa) {
+            memcpy(g_sfa[i].cwd, gcwd, l+1);
+            sfa_unlk();
+            return;
+        }
+        if (!g_sfa[i].fa && free_i<0) free_i = i;
+    }
+    if (free_i >= 0) {
+        g_sfa[free_i].fa = fa;
+        memcpy(g_sfa[free_i].cwd, gcwd, l+1);
+    }
+    sfa_unlk();
+}
+static int sfa_get(const void*fa, char*out, size_t cap) {
+    if (!fa) return 0;
+    sfa_lk();
+    for (int i = 0; i<MAX_SPAWN_FA; i++) {
+        if (g_sfa[i].fa == fa) {
+            size_t l = strlen(g_sfa[i].cwd);
+            if (l<cap) {
+                memcpy(out, g_sfa[i].cwd, l+1);
+                sfa_unlk();
+                return 1;
+            }
+        }
+    }
+    sfa_unlk();
+    return 0;
+}
+static const char*host_to_guest_dir(const char*h, char*rbuf) {
+    if (!h || !h[0]) return NULL;
+    if (hasroot(h)) {
+        const char*g = h+g_rl;
+        return *g ? g : "/";
+    }
+    const char*rb = rev_bind(h, rbuf);
+    if (rb) return rb;
+    return h;
+}
+EXP int posix_spawn_file_actions_init(void*fa) {
+    static int (*real)(void*);
+    sfa_clear(fa);
+    if (!real) real = nextsym("posix_spawn_file_actions_init");
+    return real ? real(fa) : ENOSYS;
+}
+EXP int posix_spawn_file_actions_destroy(void*fa) {
+    static int (*real)(void*);
+    sfa_clear(fa);
+    if (!real) real = nextsym("posix_spawn_file_actions_destroy");
+    return real ? real(fa) : ENOSYS;
+}
+EXP int posix_spawn_file_actions_addchdir_np(void*fa, const char*path) {
+    static int (*real)(void*, const char*);
+    if (!real) real = nextsym("posix_spawn_file_actions_addchdir_np");
+    if (!real) return ENOSYS;
+    if (path && g_rl) {
+        char hb[PM], rbuf[PM];
+        const char*h;
+        if (tr(AT_FDCWD, path, hb, 1, &h)<0) return geterr();
+        const char*gcwd = host_to_guest_dir(h, rbuf);
+        if (gcwd) sfa_set(fa, gcwd);
+        return real(fa, h);
+    }
+    return real(fa, path);
+}
+EXP int posix_spawn_file_actions_addfchdir_np(void*fa, int fd) {
+    static int (*real)(void*, int);
+    if (!real) real = nextsym("posix_spawn_file_actions_addfchdir_np");
+    if (!real) return ENOSYS;
+    int r = real(fa, fd);
+    if (r == 0 && g_rl && fd >= 0) {
+        char fp[32], hp[PM], rbuf[PM];
+        fdpath(fp, fd);
+        long n = sc(N_readlinkat, AT_FDCWD, (long) fp, (long) hp, PM-1, 0, 0);
+        if (n>0) {
+            hp[n] = 0;
+            const char*gcwd = host_to_guest_dir(hp, rbuf);
+            if (gcwd) sfa_set(fa, gcwd);
+        }
+    }
+    return r;
+}
+EXP int posix_spawn_file_actions_addopen(void*fa, int fd, const char*path, int oflag, int mode) {
+    static int (*real)(void*, int, const char*, int, int);
+    if (!real) real = nextsym("posix_spawn_file_actions_addopen");
+    if (!real) return ENOSYS;
+    if (path && g_rl) {
+        char tmp[PM];
+        if (path[0] == '/' || !sfa_get(fa, tmp, sizeof tmp)) {
+            char hb[PM];
+            const char*h;
+            int fol = !((oflag&O_NOFOLLOW) || ((oflag&(O_CREAT|O_EXCL)) == (O_CREAT|O_EXCL)));
+            if (tr(AT_FDCWD, path, hb, fol, &h)<0) return geterr();
+            return real(fa, fd, h, oflag, mode);
+        }
+    }
+    return real(fa, fd, path, oflag, mode);
+}
 typedef int(*spawn_fn)(int*, const char*, const void*, const void*, char*const[], char*const[]);
 static int do_spawn(int*pid, const char*path, const void*fa, const void*attr, char*const argv[], char*const envp[]) {
     static spawn_fn real;
@@ -787,8 +1288,10 @@ static int do_spawn(int*pid, const char*path, const void*fa, const void*attr, ch
     a.n = 0;
     const char*p;
     char**av, **ev;
+    char scwd[PM];
+    int has_scwd = sfa_get(fa, scwd, sizeof scwd);
     if (!real) real = (spawn_fn) nextsym("posix_spawn");
-    if (prep_exec(&a, path, argv, envp, &p, &av, &ev)<0) {
+    if (prep_exec(&a, path, argv, envp, &p, &av, &ev, has_scwd ? scwd : NULL)<0) {
         int e = geterr();
         afree(&a);
         return e;

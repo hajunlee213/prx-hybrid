@@ -9,8 +9,9 @@ static char g_loader[PM];
 static char g_qemu[PM];
 static char g_proot[PM];
 static char g_proot_tmp[PM];
-static char g_proot_force[1024];
-static char g_proot_skip[1024];
+static char g_proot_force[4096];
+static char g_proot_skip[4096];
+static char g_proot_flags[256];
 #define BENV 16384
 static char g_bindenv[BENV];
 static int g_noargv0;
@@ -44,3 +45,4 @@ static char g_bhost[MAXB][BPM];
 static size_t g_bhlen[MAXB];
 static int g_bid[MAXB];
 static int g_nb;
+static int g_builtin_nb;

@@ -96,7 +96,9 @@ EXP int creat64(const char*p, int m) {
 }
 EXP int openat2(int d, const char*p, const void*how, size_t sz) {
     static int(*f)(int, const char*, const void*, size_t);
-    TR1(d, p, 1) if (!f) f = nextsym("openat2");
+    int fl = (how && sz >= 8) ? (int)(*(const u64*) how) : 0;
+    int fol = !((fl&O_NOFOLLOW) || ((fl&(O_CREAT|O_EXCL)) == (O_CREAT|O_EXCL)));
+    TR1(d, p, fol) if (!f) f = nextsym("openat2");
     if (f) return f(d, h1, how, sz);
     return (int) ret(SC4(N_openat2, d, h1, how, sz));
 }

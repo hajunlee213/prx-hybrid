@@ -39,6 +39,7 @@
 #define N_getegid 177
 #define N_gettid 178
 #define N_execve 221
+#define N_execveat 281
 #define N_renameat2 276
 #define N_getrandom 278
 #define N_memfd_create 279
@@ -110,6 +111,7 @@
 #define N_utimensat 280
 #define N_pipe2 293
 #define N_renameat2 316
+#define N_execveat 322
 #define N_getrandom 318
 #define N_memfd_create 319
 #define N_statx 332
@@ -172,6 +174,7 @@
 #define N_utimensat 320
 #define N_pipe2 331
 #define N_renameat2 353
+#define N_execveat 358
 #define N_getrandom 355
 #define N_memfd_create 356
 #define N_statx 383

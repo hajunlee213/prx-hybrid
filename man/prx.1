@@ -55,6 +55,9 @@ Run as the host user instead of fake root.
 Skip the workarounds for a host seccomp policy (Android): the loader/libc patch,
 the SIGSYS handler and the GLIBC_TUNABLES rseq default. Same as PRX_SECCOMP=0.
 .TP
+.B \-\-no\-proot\-fallback
+Disable automatic proot fallback for static and Go ELF binaries.
+.TP
 .B \-\-trace
 Debug syscall and seccomp tracing.
 .TP
@@ -132,6 +135,25 @@ to the glibc loader. Normally this is detected automatically, because
 .B \-\-argv0
 exists only in glibc 2.33 and later; with an older rootfs the guest shell sees
 its full path as argv[0].
+.TP
+.B PRX_PROOT
+Path to a \fBproot\fR binary used as automatic fallback for static or Go ELF
+binaries, or \fB0\fR to disable fallback (default: auto-detected from PATH).
+.TP
+.B PRX_PROOT_FORCE
+Colon-separated list of guest paths or basenames forced to run via \fBproot\fR.
+.TP
+.B PRX_PROOT_PRESET
+Set to 0 to disable merging the built-in inline-syscall preset and
+\fIproot-force.conf\fR into \fBPRX_PROOT_FORCE\fR (default 1).
+.TP
+.B PRX_PROOT_SKIP
+Colon-separated list of guest paths or basenames excluded from \fBproot\fR fallback.
+.TP
+.B PRX_OPEN_AUTO
+Set to 0 to disable automatically binding the host \fBprx-open\fR socket
+directory into \fI/tmp/prx-open\fR and \fI/tmp/xdg/prx-open\fR on \fBprx login\fR
+(default 1).
 .SH EMULATOR
 .B pemu
 is a small, experimental user-mode emulator that can replace qemu-user:

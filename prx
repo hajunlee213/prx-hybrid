@@ -64,7 +64,10 @@ Environment:
   PRX_QEMU=pemu     Use the built-in experimental emulator
   PRX_PROOT=PATH|0  proot binary for static/Go ELF fallback (0 = disable; default: auto)
   PRX_PROOT_FORCE=L Colon-separated guest paths/names forced to run via proot
+  PRX_PROOT_PRESET=0|1
+                    1 = merge built-in inline-syscall preset and proot-force.conf (default 1)
   PRX_PROOT_SKIP=L  Colon-separated guest paths/names excluded from proot fallback
+  PRX_OPEN_AUTO=0|1 1 = auto-bind host prx-open socket dir when present (default 1)
   GLIBC_TUNABLES    Passed to the guest (default: glibc.pthread.rseq=0)
   PEMU_JIT=0        Disable the pemu JIT (pass into the guest with -e PEMU_JIT=0)
   PEMU_JIT_STATS=1  Print pemu_x64 JIT statistics at exit (use -e PEMU_JIT_STATS=1)
@@ -247,6 +250,18 @@ esac
 if [ "$PRX_SESS" != "-" ] && [ -n "$PRX_RFS" ]; then break; fi
 done < "/proc/$1/environ"; } 2>/dev/null || true
 }
+prx_proc_rel() {
+local line
+PROC_PPID=""
+PROC_TPID=""
+{ while IFS= read -r line; do
+case "$line" in
+PPid:*)      PROC_PPID="${line#PPid:}"; PROC_PPID="${PROC_PPID#"${PROC_PPID%%[! 	]*}"}" ;;
+TracerPid:*) PROC_TPID="${line#TracerPid:}"; PROC_TPID="${PROC_TPID#"${PROC_TPID%%[! 	]*}"}" ;;
+esac
+if [ -n "$PROC_PPID" ] && [ -n "$PROC_TPID" ]; then break; fi
+done < "/proc/$1/status"; } 2>/dev/null || true
+}
 prx_reap() {
 [ "${PRX_KEEP:-0}" = 1 ] && return 0
 local tok="${1:-}" rdir="${2:-}" pglead="${3:-0}"
@@ -297,8 +312,91 @@ kill -TERM $fallback_pids 2>/dev/null || true
 target_pids="$target_pids$fallback_pids"
 fi
 [ -z "$target_pids" ] && return 0
-sleep 0.15
+local -a proc_ppid=() proc_tpid=() all_pids=() is_target=() is_tracer=() is_tracee=()
+local PROC_PPID="" PROC_TPID="" t changed=1
+for pid in $target_pids; do is_target[pid]=1; done
+for p in /proc/[0-9]*; do
+pid="${p#/proc/}"
+if [ "$pid" = "$$" ] || [ "$pid" = "${BASHPID:-$$}" ]; then continue; fi
+[ -r "$p/status" ] || continue
+prx_proc_rel "$pid"
+[ -n "$PROC_PPID" ] || continue
+all_pids+=("$pid")
+proc_ppid[pid]="$PROC_PPID"
+proc_tpid[pid]="${PROC_TPID:-0}"
+t="${PROC_TPID:-0}"
+if [ "$t" != 0 ] && [ "$t" != "$pid" ] && [ -n "${is_target[t]:-}" ]; then
+is_tracee[pid]=1
+is_tracer[t]=1
+fi
+done
+while [ "$changed" = 1 ]; do
+changed=0
+for pid in ${all_pids[@]+"${all_pids[@]}"}; do
+if [ -n "${is_tracee[pid]:-}" ] || [ -n "${is_tracer[pid]:-}" ]; then continue; fi
+if [ -n "${is_tracee[${proc_ppid[pid]:-0}]:-}" ] || [ -n "${is_tracee[${proc_tpid[pid]:-0}]:-}" ]; then
+is_tracee[pid]=1
+changed=1
+fi
+done
+done
+local -a tracee_pids=() tracer_pids=() other_pids=()
+for pid in ${all_pids[@]+"${all_pids[@]}"}; do
+if [ -n "${is_tracee[pid]:-}" ]; then
+tracee_pids+=("$pid")
+elif [ -n "${is_tracer[pid]:-}" ]; then
+tracer_pids+=("$pid")
+elif [ -n "${is_target[pid]:-}" ]; then
+other_pids+=("$pid")
+fi
+done
 for pid in $target_pids; do
+if [ -z "${is_tracee[pid]:-}" ] && [ -z "${is_tracer[pid]:-}" ]; then
+case " ${other_pids[*]-} " in *" $pid "*) ;; *) other_pids+=("$pid") ;; esac
+fi
+done
+if [ ${#tracee_pids[@]} -gt 0 ]; then
+kill -TERM "${tracee_pids[@]}" 2>/dev/null || true
+fi
+if [ ${#other_pids[@]} -gt 0 ]; then
+kill -TERM "${other_pids[@]}" 2>/dev/null || true
+fi
+local i alive
+for i in 1 2 3; do
+alive=0
+for pid in ${tracee_pids[@]+"${tracee_pids[@]}"} ${other_pids[@]+"${other_pids[@]}"}; do
+if [ -d "/proc/$pid" ]; then alive=1; break; fi
+done
+[ "$alive" = 0 ] && break
+sleep 0.05
+done
+local killed_tracee=0
+for pid in ${tracee_pids[@]+"${tracee_pids[@]}"}; do
+if [ -d "/proc/$pid" ]; then
+kill -KILL "$pid" 2>/dev/null || true
+killed_tracee=1
+fi
+done
+if [ ${#tracer_pids[@]} -gt 0 ]; then
+for p in /proc/[0-9]*; do
+pid="${p#/proc/}"
+if [ "$pid" = "$$" ] || [ "$pid" = "${BASHPID:-$$}" ]; then continue; fi
+[ -r "$p/status" ] || continue
+prx_proc_rel "$pid"
+t="${PROC_TPID:-0}"
+if [ "$t" != 0 ] && [ "$t" != "$pid" ] && [ -n "${is_tracer[t]:-}" ]; then
+kill -KILL "$pid" 2>/dev/null || true
+killed_tracee=1
+fi
+done
+[ "$killed_tracee" = 1 ] && sleep 0.02
+fi
+for pid in ${other_pids[@]+"${other_pids[@]}"}; do
+if [ -d "/proc/$pid" ]; then
+kill -KILL "$pid" 2>/dev/null || true
+fi
+done
+for pid in ${tracer_pids[@]+"${tracer_pids[@]}"}; do
 if [ -d "/proc/$pid" ]; then
 kill -KILL "$pid" 2>/dev/null || true
 fi
@@ -635,15 +733,28 @@ chk_binds_total() {
 if [ "$nbinds" -gt 50 ]; then die "Too many --bind options (limit 50)"; fi
 if [ "${#binds}" -ge 16000 ]; then die "--bind list too long (limit 16000 bytes in total)"; fi
 }
+prx_colon_add() {
+local cur="$1" list="$2" item
+local IFS=':'
+for item in $list; do
+[ -n "$item" ] || continue
+case ":$cur:" in
+*":$item:"*) ;;
+*) cur="${cur:+$cur:}$item" ;;
+esac
+done
+printf '%s' "$cur"
+}
 cmd_login() {
 [ $# -ge 1 ] || { usage; exit 1; }
 local name="$1"; shift
 local R binds="" nbinds=0 wd=/root wdset=0 fake=1 bh bg trace=0 seccomp="${PRX_SECCOMP:-1}"
-local proot_bin="${PRX_PROOT-__AUTO__}" proot_tmp=""
+local proot_bin="${PRX_PROOT-__AUTO__}" proot_tmp="" proot_flags=""
 local -a extra_envs=()
 chk "$name"
 R="$(rootdir "$name")"
 [ -d "$R" ] || die "Rootfs '$name' does not exist. Use: prx install $name ARCHIVE"
+R="$(readlink -f "$R" 2>/dev/null || echo "$R")"
 mkdir -p "$(rpath "$R" /etc/pam.d)" "$(rpath "$R" /etc/sudoers.d)"
 for pam_svc in sudo su chfn chsh login other sshd; do
 rwfile "$R" "/etc/pam.d/$pam_svc" 'auth sufficient pam_permit.so\naccount sufficient pam_permit.so\nsession sufficient pam_permit.so\npassword sufficient pam_permit.so\n'
@@ -693,18 +804,51 @@ case "$2" in
 *:*:*) die "Bind paths must not contain ':' (got '$2'); use HOST:GUEST with a single ':'" ;;
 *:*) bh="${2%%:*}"; bg="${2#*:}"
 [ -e "$bh" ] || die "Host bind source does not exist: $bh"
-case "$bh" in /*) ;; *) bh="$(readlink -f "$bh")" ;; esac
+bh="$(readlink -f "$bh")"
 case "$bg" in /*) ;; *) die "Guest bind path must be absolute: $bg" ;; esac
 case "$bh$bg" in *=*) die "Bind paths must not contain '='" ;; esac
 chk_bind "$bg" "$bh"
+if [ -d "$bh" ]; then
 mkdir -p "$(rpath "$R" "$bg")" 2>/dev/null || true
-binds="${binds:+$binds:}$bg=$bh"; nbinds=$((nbinds+1)); chk_binds_total ;;
+else
+local bdst=""
+bdst="$(rpath "$R" "$bg" nofollow 2>/dev/null)" || bdst=""
+if [ -n "$bdst" ] && [ ! -e "$bdst" ] && [ ! -L "$bdst" ]; then
+mkdir -p "$(dirname "$bdst")" 2>/dev/null || true
+touch "$bdst" 2>/dev/null || true
+fi
+fi
+if [ "$bg" = "$bh" ]; then
+binds="${binds:+$binds:}$bh"
+else
+binds="${binds:+$binds:}$bg=$bh"
+fi
+nbinds=$((nbinds+1)); chk_binds_total ;;
 *)   [ -e "$2" ] || die "Host bind path does not exist: $2"
-bh="$2"; case "$bh" in /*) ;; *) bh="$(readlink -f "$bh")" ;; esac
-case "$bh" in *=*) die "Bind paths must not contain '='" ;; esac
-chk_bind "$bh" "$bh"
-mkdir -p "$(rpath "$R" "$bh")" 2>/dev/null || true
-binds="${binds:+$binds:}$bh"; nbinds=$((nbinds+1)); chk_binds_total ;;
+bh="$(readlink -f "$2")"
+case "$2" in
+/*) bg="$2"
+while [ "${#bg}" -gt 1 ] && [ "${bg%/}" != "$bg" ]; do bg="${bg%/}"; done ;;
+*)  bg="$bh" ;;
+esac
+case "$bh$bg" in *=*) die "Bind paths must not contain '='" ;; esac
+chk_bind "$bg" "$bh"
+if [ -d "$bh" ]; then
+mkdir -p "$(rpath "$R" "$bg")" 2>/dev/null || true
+else
+local bdst=""
+bdst="$(rpath "$R" "$bg" nofollow 2>/dev/null)" || bdst=""
+if [ -n "$bdst" ] && [ ! -e "$bdst" ] && [ ! -L "$bdst" ]; then
+mkdir -p "$(dirname "$bdst")" 2>/dev/null || true
+touch "$bdst" 2>/dev/null || true
+fi
+fi
+if [ "$bg" = "$bh" ]; then
+binds="${binds:+$binds:}$bh"
+else
+binds="${binds:+$binds:}$bg=$bh"
+fi
+nbinds=$((nbinds+1)); chk_binds_total ;;
 esac
 shift 2 ;;
 -w|--workdir) [ $# -ge 2 ] || die "-w requires a directory"; case "$2" in /*) wd="$2"; wdset=1 ;; *) die "-w requires an absolute guest path: $2" ;; esac; shift 2 ;;
@@ -719,6 +863,34 @@ shift 2 ;;
 esac
 done
 case "$seccomp" in 0|1) ;; *) die "PRX_SECCOMP must be 0 or 1 (got: $seccomp)" ;; esac
+if [ "${PRX_OPEN_AUTO:-1}" != 0 ]; then
+local open_cand open_dir="" open_bg open_entry
+for open_cand in "${PRX_OPEN_SOCK_DIR:-}" "${PREFIX:+$PREFIX/tmp/prx-open}" "${TMPDIR:+$TMPDIR/prx-open}"; do
+if [ -n "$open_cand" ] && [ -S "$open_cand/socket" ]; then
+open_dir="$(readlink -f "$open_cand" 2>/dev/null || echo "$open_cand")"
+break
+fi
+done
+if [ -n "$open_dir" ] && [ "${#open_dir}" -lt 1024 ]; then
+case "$open_dir" in
+*:*|*=*) ;;
+*)
+for open_bg in /tmp/prx-open /tmp/xdg/prx-open; do
+case ":$binds:" in *":$open_bg="*|*":$open_bg:"*) continue ;; esac
+[ "$nbinds" -lt 50 ] || break
+if [ "$open_bg" = "$open_dir" ]; then
+open_entry="$open_dir"
+else
+open_entry="$open_bg=$open_dir"
+fi
+[ $(( ${#binds} + ${#open_entry} + 1 )) -lt 16000 ] || break
+mkdir -p "$(rpath "$R" "$open_bg")" 2>/dev/null || true
+binds="${binds:+$binds:}$open_entry"
+nbinds=$((nbinds+1))
+done ;;
+esac
+fi
+fi
 local vuser="" vhome="/root"
 if [ "$fake" = 0 ]; then
 local huid hgid hu
@@ -762,9 +934,16 @@ fi
 elif [ "$proot_bin" = "0" ] || [ -z "$proot_bin" ]; then
 proot_bin=""
 else
-[ -x "$proot_bin" ] || proot_bin="$(command -v "$proot_bin" 2>/dev/null || true)"
-[ -n "$proot_bin" ] && [ -x "$proot_bin" ] || die "PRX_PROOT executable not found: ${PRX_PROOT}"
+[ -f "$proot_bin" ] && [ -x "$proot_bin" ] || proot_bin="$(command -v "$proot_bin" 2>/dev/null || true)"
+[ -n "$proot_bin" ] && [ -f "$proot_bin" ] && [ -x "$proot_bin" ] || die "PRX_PROOT executable not found: ${PRX_PROOT}"
 proot_bin="$(readlink -f "$proot_bin" 2>/dev/null || echo "$proot_bin")"
+fi
+if [ -n "$proot_bin" ]; then
+local proot_help=""
+proot_help="$("$proot_bin" --help 2>&1 || true)"
+case "$proot_help" in *--link2symlink*) proot_flags="${proot_flags:+$proot_flags }--link2symlink" ;; esac
+case "$proot_help" in *--kill-on-exit*) proot_flags="${proot_flags:+$proot_flags }--kill-on-exit" ;; esac
+case "$proot_help" in *--sysvipc*)      proot_flags="${proot_flags:+$proot_flags }--sysvipc" ;; esac
 fi
 proot_tmp="${PROOT_TMP_DIR:-${TMPDIR:-${PREFIX:+$PREFIX/tmp}}}"
 [ -n "$proot_tmp" ] || proot_tmp="/tmp"
@@ -916,8 +1095,28 @@ local -a tz_envs=(TZDIR="$R/usr/share/zoneinfo") tzf
 if tzf="$(rpath "$R" /etc/localtime 2>/dev/null)" && [ -f "$tzf" ]; then tz_envs+=(TZ=":$tzf"); else tz_envs+=(TZ=UTC); fi
 local -a proot_envs=()
 if [ -n "$proot_bin" ]; then
+local proot_force=""
+if [ "${PRX_PROOT_PRESET:-1}" != 0 ]; then
+proot_force="$(prx_colon_add "$proot_force" "bun:uv:uvx:ruff:yazi:hx:helix:mise:zellij:zig:zls")"
+fi
+local pconf="${XDG_CONFIG_HOME:-$HOME/.config}/prx/proot-force.conf"
+if [ -r "$pconf" ]; then
+local pline
+while IFS= read -r pline || [ -n "$pline" ]; do
+pline="${pline%%$'\r'}"
+pline="${pline%%#*}"
+pline="${pline#"${pline%%[![:space:]]*}"}"
+pline="${pline%"${pline##*[![:space:]]}"}"
+[ -n "$pline" ] || continue
+proot_force="$(prx_colon_add "$proot_force" "$pline")"
+done < "$pconf"
+fi
+if [ -n "${PRX_PROOT_FORCE:-}" ]; then
+proot_force="$(prx_colon_add "$proot_force" "$PRX_PROOT_FORCE")"
+fi
 proot_envs+=(PRX_PROOT="$proot_bin" PRX_PROOT_TMP="$proot_tmp")
-[ -n "${PRX_PROOT_FORCE:-}" ] && proot_envs+=(PRX_PROOT_FORCE="$PRX_PROOT_FORCE")
+[ -n "$proot_flags" ] && proot_envs+=(PRX_PROOT_FLAGS="$proot_flags")
+[ -n "$proot_force" ] && proot_envs+=(PRX_PROOT_FORCE="$proot_force")
 [ -n "${PRX_PROOT_SKIP:-}" ] && proot_envs+=(PRX_PROOT_SKIP="$PRX_PROOT_SKIP")
 fi
 local rfd="" wfd="" watcher=""
@@ -927,7 +1126,7 @@ local rwfd="" fifo="" d
 if { exec {rfd}< <(:) && [ -n "$rfd" ]; } 2>/dev/null; then
 local psub="${!:-}"
 if ! { exec {wfd}>"/proc/self/fd/$rfd"; } 2>/dev/null; then
-exec {rfd}<&- 2>/dev/null || true
+{ exec {rfd}<&-; } 2>/dev/null || true
 rfd=""; wfd=""
 fi
 if [ -n "$psub" ]; then wait "$psub" 2>/dev/null || true; fi
@@ -940,13 +1139,13 @@ fifo="$d/.prx-watch.$$.$RANDOM"
 rm -f "$fifo" 2>/dev/null || true
 if mkfifo -m 0600 "$fifo" 2>/dev/null; then
 if { exec {rwfd}<>"$fifo" && exec {rfd}<"$fifo" && exec {wfd}>"$fifo"; } 2>/dev/null; then
-exec {rwfd}>&- 2>/dev/null || true
+{ exec {rwfd}>&-; } 2>/dev/null || true
 rm -f "$fifo" 2>/dev/null || true
 break
 fi
-if [ -n "$rwfd" ]; then exec {rwfd}<&- 2>/dev/null || true; fi
-if [ -n "$rfd" ]; then exec {rfd}<&- 2>/dev/null || true; fi
-if [ -n "$wfd" ]; then exec {wfd}>&- 2>/dev/null || true; fi
+if [ -n "$rwfd" ]; then { exec {rwfd}<&-; } 2>/dev/null || true; fi
+if [ -n "$rfd" ]; then { exec {rfd}<&-; } 2>/dev/null || true; fi
+if [ -n "$wfd" ]; then { exec {wfd}>&-; } 2>/dev/null || true; fi
 rm -f "$fifo" 2>/dev/null || true
 rfd=""; wfd=""; rwfd=""
 fi
@@ -957,15 +1156,15 @@ if [ -n "$wfd" ]; then
 (
 trap '' TERM HUP INT PIPE
 wclose="$wfd"; wmsg=""
-if [ -n "$wclose" ]; then exec {wclose}>&- 2>/dev/null || true; fi
+if [ -n "$wclose" ]; then { exec {wclose}>&-; } 2>/dev/null || true; fi
 IFS= read -r -u "$rfd" wmsg || true
-exec {rfd}<&- 2>/dev/null || true
+{ exec {rfd}<&-; } 2>/dev/null || true
 if [ "$wmsg" != clean ]; then
 prx_reap "$tok" "$R" "$pglead"
 fi
 ) >/dev/null 2>&1 </dev/null &
 watcher=$!
-exec {rfd}<&- 2>/dev/null || true
+{ exec {rfd}<&-; } 2>/dev/null || true
 rfd=""
 fi
 fi
@@ -991,7 +1190,7 @@ trap : INT
 if [ -n "$wfd" ]; then
 (
 gclose="$wfd"
-if [ -n "$gclose" ]; then exec {gclose}>&- 2>/dev/null || true; fi
+if [ -n "$gclose" ]; then { exec {gclose}>&-; } 2>/dev/null || true; fi
 exec "${launch[@]}"
 ) || rc=$?
 else
@@ -1001,12 +1200,12 @@ trap - INT
 if [ -n "$wfd" ]; then
 trap '' PIPE
 printf 'clean\n' 1>&"$wfd" 2>/dev/null || true
-exec {wfd}>&- 2>/dev/null || true
+{ exec {wfd}>&-; } 2>/dev/null || true
 wfd=""
 if [ -n "$watcher" ]; then wait "$watcher" 2>/dev/null || true; fi
 trap - PIPE
 fi
-prx_reap "$tok" "" "$pglead"
+prx_reap "$tok" "$R" "$pglead"
 exit "$rc"
 }
 cmd_fixperm() {

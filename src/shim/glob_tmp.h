@@ -154,6 +154,233 @@ EXP int shm_unlink(const char*name) {
     if (shm_path(name, b)<0) return-1;
     return unlink(b);
 }
+static int sem_path(const char*name, char*out) {
+    if (!name) return (int) fail(EINVAL);
+    while (*name == '/') name++;
+    size_t n = strlen(name);
+    if (!n || (n == 1 && name[0] == '.') || (n == 2 && name[0] == '.' && name[1] == '.')) return (int) fail(EINVAL);
+    for (size_t i = 0; i<n; i++) if (name[i] == '/') return (int) fail(EINVAL);
+    if (n>251 || n+14 >= PM) return (int) fail(ENAMETOOLONG);
+    memcpy(out, "/dev/shm/sem.", 13);
+    memcpy(out+13, name, n+1);
+    return 0;
+}
+#define MAX_LOCAL_SEM 256
+struct prx_local_sem {
+    void*addr;
+    u64 dev;
+    u64 ino;
+    int refcnt;
+};
+static struct prx_local_sem g_sems[MAX_LOCAL_SEM];
+static volatile int g_sem_lk;
+static void sem_lk(void) {
+#if defined(__aarch64__)
+    unsigned int tmp, res;
+    __asm__ volatile(
+        "1: ldaxr %w0, [%2]\n"
+        "   cbnz  %w0, 1b\n"
+        "   mov   %w0, #1\n"
+        "   stxr  %w1, %w0, [%2]\n"
+        "   cbnz  %w1, 1b\n"
+        : "=&r"(tmp), "=&r"(res) : "r"(&g_sem_lk) : "memory");
+#else
+    while (__atomic_exchange_n(&g_sem_lk, 1, __ATOMIC_ACQUIRE)) {}
+#endif
+}
+static void sem_unlk(void) {
+    __atomic_store_n(&g_sem_lk, 0, __ATOMIC_RELEASE);
+}
+static int sem_write_all(int fd, const void*buf, size_t len) {
+    size_t off = 0;
+    while (off<len) {
+        long w = SC3(N_write, fd, (const char*) buf+off, len-off);
+        if (w<0) {
+            if (w == -EINTR) continue;
+            fail((int)-w);
+            return-1;
+        }
+        if (w == 0) {
+            fail(EIO);
+            return-1;
+        }
+        off += (size_t) w;
+    }
+    return 0;
+}
+EXP void*sem_open(const char*name, int oflag, ...) {
+    static int (*real_sem_init)(void*, int, unsigned int);
+    static void*(*real_mmap)(void*, size_t, int, int, int, long);
+    static int (*real_munmap)(void*, size_t);
+    int mode = 0;
+    unsigned int value = 0;
+    if (oflag&O_CREAT) {
+        __builtin_va_list ap;
+        __builtin_va_start(ap, oflag);
+        mode = __builtin_va_arg(ap, int);
+        value = __builtin_va_arg(ap, unsigned int);
+        __builtin_va_end(ap);
+        if (value>0x7fffffffU) {
+            fail(EINVAL);
+            return NULL;
+        }
+    }
+    char b[PM];
+    if (sem_path(name, b)<0) return NULL;
+    int fd = -1;
+    if (!(oflag&O_CREAT)) {
+        fd = do_open(AT_FDCWD, b, O_RDWR|O_NOFOLLOW|O_CLOEXEC, 0);
+    } else {
+        if (!(oflag&O_EXCL)) {
+            fd = do_open(AT_FDCWD, b, O_RDWR|O_NOFOLLOW|O_CLOEXEC, 0);
+        }
+        if (fd<0) {
+            if (!real_sem_init) real_sem_init = nextsym("sem_init");
+            if (!real_sem_init) {
+                fail(ENOSYS);
+                return NULL;
+            }
+            u64 sbuf[4] = {0, 0, 0, 0};
+            if (real_sem_init(sbuf, 1, value)<0) return NULL;
+            char tmpl[] = "/dev/shm/.sem.XXXXXX";
+            int tfd = tmpgen(tmpl, 0, O_CLOEXEC, 0);
+            if (tfd<0) return NULL;
+            if (sem_write_all(tfd, sbuf, sizeof sbuf)<0) {
+                int e = geterr();
+                sc(N_close, tfd, 0, 0, 0, 0, 0);
+                unlink(tmpl);
+                fail(e);
+                return NULL;
+            }
+            sc(N_fchmod, tfd, mode&0777, 0, 0, 0, 0);
+            char htb[PM], hdb[PM];
+            const char*htmp, *hdst;
+            if (tr(AT_FDCWD, tmpl, htb, 0, &htmp)<0 || tr(AT_FDCWD, b, hdb, 0, &hdst)<0) {
+                int e = geterr();
+                sc(N_close, tfd, 0, 0, 0, 0, 0);
+                unlink(tmpl);
+                fail(e);
+                return NULL;
+            }
+            long lr = SC5(N_linkat, AT_FDCWD, htmp, AT_FDCWD, hdst, 0);
+            SC3(N_unlinkat, AT_FDCWD, htmp, 0);
+            if (lr == 0) {
+                fd = tfd;
+            } else if (lr == -EEXIST) {
+                sc(N_close, tfd, 0, 0, 0, 0, 0);
+                if (oflag&O_EXCL) {
+                    fail(EEXIST);
+                    return NULL;
+                }
+                fd = do_open(AT_FDCWD, b, O_RDWR|O_NOFOLLOW|O_CLOEXEC, 0);
+            } else if (lr == -EACCES || lr == -EPERM) {
+                sc(N_close, tfd, 0, 0, 0, 0, 0);
+                fd = do_open(AT_FDCWD, b, O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, mode&0777);
+                if (fd >= 0) {
+                    if (sem_write_all(fd, sbuf, sizeof sbuf)<0) {
+                        int e = geterr();
+                        sc(N_close, fd, 0, 0, 0, 0, 0);
+                        unlink(b);
+                        fail(e);
+                        return NULL;
+                    }
+                } else if (geterr() == EEXIST && !(oflag&O_EXCL)) {
+                    fd = do_open(AT_FDCWD, b, O_RDWR|O_NOFOLLOW|O_CLOEXEC, 0);
+                } else {
+                    return NULL;
+                }
+            } else {
+                sc(N_close, tfd, 0, 0, 0, 0, 0);
+                fail((int)-lr);
+                return NULL;
+            }
+        }
+    }
+    if (fd<0) return NULL;
+    char st[256];
+    if (sc(N_fstat, fd, (long) st, 0, 0, 0, 0)<0) {
+        sc(N_close, fd, 0, 0, 0, 0, 0);
+        fail(EINVAL);
+        return NULL;
+    }
+    u64 dev = *(const u64*) st;
+    u64 ino = *(const u64*)(st+OFF_INO);
+    sem_lk();
+    for (int i = 0; i<MAX_LOCAL_SEM; i++) {
+        if (g_sems[i].addr && g_sems[i].dev == dev && g_sems[i].ino == ino) {
+            g_sems[i].refcnt++;
+            void*addr = g_sems[i].addr;
+            sem_unlk();
+            sc(N_close, fd, 0, 0, 0, 0, 0);
+            return addr;
+        }
+    }
+    sem_unlk();
+    if (!real_mmap) real_mmap = nextsym("mmap");
+    if (!real_mmap) {
+        sc(N_close, fd, 0, 0, 0, 0, 0);
+        fail(ENOSYS);
+        return NULL;
+    }
+    void*addr = real_mmap(NULL, 32, PROT_READ_|PROT_WRITE_, MAP_SHARED_, fd, 0);
+    sc(N_close, fd, 0, 0, 0, 0, 0);
+    if (addr == (void*)-1 || (unsigned long) addr >= (unsigned long)-4095UL) {
+        fail(ENOMEM);
+        return NULL;
+    }
+    sem_lk();
+    for (int i = 0; i<MAX_LOCAL_SEM; i++) {
+        if (g_sems[i].addr && g_sems[i].dev == dev && g_sems[i].ino == ino) {
+            g_sems[i].refcnt++;
+            void*existing = g_sems[i].addr;
+            sem_unlk();
+            if (!real_munmap) real_munmap = nextsym("munmap");
+            if (real_munmap) real_munmap(addr, 32);
+            return existing;
+        }
+    }
+    for (int i = 0; i<MAX_LOCAL_SEM; i++) {
+        if (!g_sems[i].addr) {
+            g_sems[i].addr = addr;
+            g_sems[i].dev = dev;
+            g_sems[i].ino = ino;
+            g_sems[i].refcnt = 1;
+            break;
+        }
+    }
+    sem_unlk();
+    return addr;
+}
+EXP int sem_close(void*sem) {
+    static int (*real_sem_close)(void*);
+    static int (*real_munmap)(void*, size_t);
+    if (!sem) return (int) fail(EINVAL);
+    sem_lk();
+    for (int i = 0; i<MAX_LOCAL_SEM; i++) {
+        if (g_sems[i].addr == sem) {
+            g_sems[i].refcnt--;
+            if (g_sems[i].refcnt <= 0) {
+                g_sems[i].addr = NULL;
+                sem_unlk();
+                if (!real_munmap) real_munmap = nextsym("munmap");
+                if (real_munmap) real_munmap(sem, 32);
+                return 0;
+            }
+            sem_unlk();
+            return 0;
+        }
+    }
+    sem_unlk();
+    if (!real_sem_close) real_sem_close = nextsym("sem_close");
+    return real_sem_close ? real_sem_close(sem) : (int) fail(EINVAL);
+}
+EXP int sem_unlink(const char*name) {
+    char b[PM];
+    if (sem_path(name, b)<0) return-1;
+    int r = unlink(b);
+    if (r<0 && geterr() == EPERM) *__errno_location() = EACCES;
+    return r;
+}
 /* ftok and setmntent read a path through glibc-internal calls. */
 EXP int ftok(const char*p, int id) {
     static int(*f)(const char*, int);

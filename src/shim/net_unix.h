@@ -87,6 +87,10 @@ EXP int connect(int fd, const void*a, unsigned l) {
     int tfd, r = un_fix(a, l, 1, na, &nl, &tfd);
     if (r<0) return-1;
     if (!f) f = nextsym("connect");
+    if (!f) {
+        un_done(tfd);
+        return (int) fail(ENOSYS);
+    }
     int rv = r ? f(fd, na, nl) : f(fd, a, l);
     int e = geterr();
     un_done(tfd);
@@ -100,6 +104,10 @@ EXP int bind(int fd, const void*a, unsigned l) {
     int tfd, r = un_fix(a, l, 0, na, &nl, &tfd);
     if (r<0) return-1;
     if (!f) f = nextsym("bind");
+    if (!f) {
+        un_done(tfd);
+        return (int) fail(ENOSYS);
+    }
     int rv = r ? f(fd, na, nl) : f(fd, a, l);
     int e = geterr();
     un_done(tfd);
@@ -113,6 +121,10 @@ EXP long sendto(int fd, const void*buf, size_t len, int fl, const void*a, unsign
     int tfd, r = a ? un_fix(a, al, 1, na, &nl, &tfd) : (tfd = -1, 0);
     if (r<0) return-1;
     if (!f) f = nextsym("sendto");
+    if (!f) {
+        un_done(tfd);
+        return fail(ENOSYS);
+    }
     long rv = r ? f(fd, buf, len, fl, na, nl) : f(fd, buf, len, fl, a, al);
     int e = geterr();
     un_done(tfd);
@@ -129,6 +141,7 @@ EXP long recvfrom(int fd, void*buf, size_t len, int fl, void*a, unsigned*al) {
 EXP int getsockname(int fd, void*a, unsigned*l) {
     static int(*f)(int, void*, unsigned*);
     if (!f) f = nextsym("getsockname");
+    if (!f) return (int) fail(ENOSYS);
     int r = f(fd, a, l);
     if (r == 0) un_strip(a, l);
     return r;
@@ -136,6 +149,7 @@ EXP int getsockname(int fd, void*a, unsigned*l) {
 EXP int getpeername(int fd, void*a, unsigned*l) {
     static int(*f)(int, void*, unsigned*);
     if (!f) f = nextsym("getpeername");
+    if (!f) return (int) fail(ENOSYS);
     int r = f(fd, a, l);
     if (r == 0) un_strip(a, l);
     return r;
@@ -143,6 +157,7 @@ EXP int getpeername(int fd, void*a, unsigned*l) {
 EXP int accept4(int fd, void*a, unsigned*l, int fl) {
     static int(*f)(int, void*, unsigned*, int);
     if (!f) f = nextsym("accept4");
+    if (!f) return (int) fail(ENOSYS);
     int r = f(fd, a, l, fl);
     if (r >= 0) un_strip(a, l);
     return r;
