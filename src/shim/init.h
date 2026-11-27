@@ -37,6 +37,10 @@ static int g_inited;
 static void prx_do_init(char**envp) {
     if (g_inited) return;
     g_inited = 1;
+    g_proot[0] = 0;
+    g_proot_tmp[0] = 0;
+    g_proot_force[0] = 0;
+    g_proot_skip[0] = 0;
     for (char**e = envp; e && *e; e++) {
         const char*s = *e;
         if (envmatch(s, "PRX_ROOTFS")) copyval(g_root, PM, s+11);
@@ -54,6 +58,14 @@ static void prx_do_init(char**envp) {
         else if (envmatch(s, "PRX_FAKEROOT")) g_fake = (s[13] == '1');
         else if (envmatch(s, "PRX_VUSER")) copyval(g_vuser, sizeof g_vuser, s+10);
         else if (envmatch(s, "PRX_CRED")) copyval(g_credbuf, sizeof g_credbuf, s+9);
+        else if (envmatch(s, "PRX_PROOT")) {
+            const char*v = s+10;
+            if (v[0] && !(v[0] == '0' && v[1] == 0)) copyval(g_proot, PM, v);
+            else g_proot[0] = 0;
+        }
+        else if (envmatch(s, "PRX_PROOT_TMP")) copyval(g_proot_tmp, PM, s+14);
+        else if (envmatch(s, "PRX_PROOT_FORCE")) copyval(g_proot_force, sizeof g_proot_force, s+16);
+        else if (envmatch(s, "PRX_PROOT_SKIP")) copyval(g_proot_skip, sizeof g_proot_skip, s+15);
     }
     g_rl = strlen(g_root);
     while (g_rl>1 && g_root[g_rl-1] == '/') g_root[--g_rl] = 0;

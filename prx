@@ -40,6 +40,7 @@ login options:
   -e, --env KEY=VAL                  Set an environment variable (repeatable)
   --no-root-id                       Run as the host user instead of fake root
   --no-seccomp                       Skip host-seccomp workarounds (same as PRX_SECCOMP=0)
+  --no-proot-fallback                Disable automatic proot fallback for static/Go binaries
   --trace                            Debug syscall and seccomp tracing
   --                                 End of options; put cmd after it if it starts with '-'
 
@@ -61,6 +62,9 @@ Environment:
   PRX_NO_ARGV0=1    Never pass --argv0 to the loader (auto-detected; glibc < 2.33 lacks it)
   PRX_QEMU=PATH     Use a specific qemu-user binary for a cross-arch rootfs
   PRX_QEMU=pemu     Use the built-in experimental emulator
+  PRX_PROOT=PATH|0  proot binary for static/Go ELF fallback (0 = disable; default: auto)
+  PRX_PROOT_FORCE=L Colon-separated guest paths/names forced to run via proot
+  PRX_PROOT_SKIP=L  Colon-separated guest paths/names excluded from proot fallback
   GLIBC_TUNABLES    Passed to the guest (default: glibc.pthread.rseq=0)
   PEMU_JIT=0        Disable the pemu JIT (pass into the guest with -e PEMU_JIT=0)
   PEMU_JIT_STATS=1  Print pemu_x64 JIT statistics at exit (use -e PEMU_JIT_STATS=1)
@@ -635,6 +639,7 @@ cmd_login() {
 [ $# -ge 1 ] || { usage; exit 1; }
 local name="$1"; shift
 local R binds="" nbinds=0 wd=/root wdset=0 fake=1 bh bg trace=0 seccomp="${PRX_SECCOMP:-1}"
+local proot_bin="${PRX_PROOT-__AUTO__}" proot_tmp=""
 local -a extra_envs=()
 chk "$name"
 R="$(rootdir "$name")"
@@ -706,6 +711,7 @@ shift 2 ;;
 -e|--env)     [ $# -ge 2 ] || die "-e requires KEY=VALUE"; case "$2" in [A-Za-z_]*=*) ;; *) die "-e requires KEY=VALUE (got '$2')" ;; esac; case "${2%%=*}" in *[!A-Za-z0-9_]*) die "-e: invalid variable name '${2%%=*}'" ;; esac; extra_envs+=("$2"); shift 2 ;;
 --no-root-id) fake=0; shift ;;
 --no-seccomp) seccomp=0; shift ;;
+--no-proot-fallback) proot_bin=""; shift ;;
 --trace)      trace=1; shift ;;
 --) shift; break ;;
 -*) die "Unknown option for 'login': $1 (put '--' before the command if it starts with '-')" ;;
@@ -742,6 +748,26 @@ info "Running $ARCH rootfs on $HARCH via $QEMU (emulated, expect slowness)"
 elif shim_stale "$SHIM"; then
 info "Compiling path-translation shim..."
 cmd_build
+fi
+if [ -n "$QEMU" ]; then
+proot_bin=""
+else
+if [ "$proot_bin" = "__AUTO__" ]; then
+if command -v proot >/dev/null 2>&1; then
+proot_bin="$(command -v proot)"
+proot_bin="$(readlink -f "$proot_bin" 2>/dev/null || echo "$proot_bin")"
+else
+proot_bin=""
+fi
+elif [ "$proot_bin" = "0" ] || [ -z "$proot_bin" ]; then
+proot_bin=""
+else
+[ -x "$proot_bin" ] || proot_bin="$(command -v "$proot_bin" 2>/dev/null || true)"
+[ -n "$proot_bin" ] && [ -x "$proot_bin" ] || die "PRX_PROOT executable not found: ${PRX_PROOT}"
+proot_bin="$(readlink -f "$proot_bin" 2>/dev/null || echo "$proot_bin")"
+fi
+proot_tmp="${PROOT_TMP_DIR:-${TMPDIR:-${PREFIX:+$PREFIX/tmp}}}"
+[ -n "$proot_tmp" ] || proot_tmp="/tmp"
 fi
 local LD; LD="$(find_loader "$R")" || die "Glibc dynamic loader not found. Container must be glibc-based."
 # ld.so --argv0 exists only in glibc >= 2.33; older rootfs get the full path as argv[0].
@@ -888,6 +914,12 @@ fi
 # and TZ=:FILE for /etc/localtime. A user -e TZ=... still wins (it comes later).
 local -a tz_envs=(TZDIR="$R/usr/share/zoneinfo") tzf
 if tzf="$(rpath "$R" /etc/localtime 2>/dev/null)" && [ -f "$tzf" ]; then tz_envs+=(TZ=":$tzf"); else tz_envs+=(TZ=UTC); fi
+local -a proot_envs=()
+if [ -n "$proot_bin" ]; then
+proot_envs+=(PRX_PROOT="$proot_bin" PRX_PROOT_TMP="$proot_tmp")
+[ -n "${PRX_PROOT_FORCE:-}" ] && proot_envs+=(PRX_PROOT_FORCE="$PRX_PROOT_FORCE")
+[ -n "${PRX_PROOT_SKIP:-}" ] && proot_envs+=(PRX_PROOT_SKIP="$PRX_PROOT_SKIP")
+fi
 local rfd="" wfd="" watcher=""
 if [ "${PRX_KEEP:-0}" != 1 ]; then
 local rwfd="" fifo="" d
@@ -951,6 +983,7 @@ PRX_SECCOMP="$seccomp" GLIBC_TUNABLES="$tun"
 ${ldenv[@]+"${ldenv[@]}"}
 ${term_envs[@]+"${term_envs[@]}"}
 ${tz_envs[@]+"${tz_envs[@]}"}
+${proot_envs[@]+"${proot_envs[@]}"}
 ${extra_envs[@]+"${extra_envs[@]}"}
 ${runner[@]+"${runner[@]}"} "$LD" --library-path "$LP" ${argv0opt[@]+"${argv0opt[@]}"} "${prog[@]}"
 )

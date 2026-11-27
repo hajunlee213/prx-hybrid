@@ -1,11 +1,12 @@
 /* exec.h - exec/spawn/system/popen with loader and env rewriting
  * Part of the prx shim (unity build: included by src/prx.c, not a standalone header). */
+#define AR_MAX 512
 struct ar {
-    void*p[256];
+    void*p[AR_MAX];
     int n;
 };
 static void*am(struct ar*a, size_t n) {
-    if (a->n >= 256) return NULL;
+    if (a->n >= AR_MAX) return NULL;
     void*p = malloc(n ? n : 1);
     if (p) a->p[a->n++] = p;
     return p;
@@ -23,30 +24,46 @@ static char*acat(struct ar*a, const char*k, const char*v) {
     return d;
 }
 static int is_ours(const char*e) {
-    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_SESSION");
+    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_SESSION") || envmatch(e, "PRX_PROOT") || envmatch(e, "PRX_PROOT_TMP") || envmatch(e, "PRX_PROOT_FORCE") || envmatch(e, "PRX_PROOT_SKIP");
 }
 #if defined(__i386__)
 /* ELF32 (the only class an i386 guest can run) */
 #define ELF_CLASS 1
 #define ELF_PHMIN 32
+#define ELF_SHMIN 40
 #define EH_PHOFF(h) ((u64)*(const u32*)((h)+28))
+#define EH_SHOFF(h) ((u64)*(const u32*)((h)+32))
 #define EH_PHES(h) (*(const u16*)((h)+42))
 #define EH_PHN(h) (*(const u16*)((h)+44))
+#define EH_SHES(h) (*(const u16*)((h)+46))
+#define EH_SHN(h) (*(const u16*)((h)+48))
+#define EH_SHSTR(h) (*(const u16*)((h)+50))
 #define PH_OFF(p) ((u64)*(const u32*)((p)+4))
 #define PH_VADDR(p) ((u64)*(const u32*)((p)+8))
 #define PH_FILESZ(p) ((u64)*(const u32*)((p)+16))
+#define PH_FLAGS(p) (*(const u32*)((p)+24))
+#define SH_OFF(s) ((u64)*(const u32*)((s)+16))
+#define SH_SZ(s) ((u64)*(const u32*)((s)+20))
 #define DYN_SZ 8
 #define DYN_TAG(d) ((long)*(const int*)(d))
 #define DYN_VAL(d) ((u64)*(const u32*)((d)+4))
 #else
 #define ELF_CLASS 2
 #define ELF_PHMIN 56
+#define ELF_SHMIN 64
 #define EH_PHOFF(h) (*(const u64*)((h)+32))
+#define EH_SHOFF(h) (*(const u64*)((h)+40))
 #define EH_PHES(h) (*(const u16*)((h)+54))
 #define EH_PHN(h) (*(const u16*)((h)+56))
+#define EH_SHES(h) (*(const u16*)((h)+58))
+#define EH_SHN(h) (*(const u16*)((h)+60))
+#define EH_SHSTR(h) (*(const u16*)((h)+62))
+#define PH_FLAGS(p) (*(const u32*)((p)+4))
 #define PH_OFF(p) (*(const u64*)((p)+8))
 #define PH_VADDR(p) (*(const u64*)((p)+16))
 #define PH_FILESZ(p) (*(const u64*)((p)+32))
+#define SH_OFF(s) (*(const u64*)((s)+24))
+#define SH_SZ(s) (*(const u64*)((s)+32))
 #define DYN_SZ 16
 #define DYN_TAG(d) (*(const long*)(d))
 #define DYN_VAL(d) (*(const u64*)((d)+8))
@@ -168,7 +185,7 @@ static void exec_cred_prepare(const char*h) {
 static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_exe) {
     int n = 0;
     while (envp && envp[n]) n++;
-    char**ne = am(a, (size_t)(n+24)*sizeof (char*));
+    char**ne = am(a, (size_t)(n+32)*sizeof (char*));
     if (!ne) return NULL;
     int k = 0;
     const char*user_preload = NULL;
@@ -202,6 +219,10 @@ static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_ex
         if (g_noargv0) ne[k++] = acat(a, "PRX_NO_ARGV0=", "1");
         if (!g_seccomp) ne[k++] = acat(a, "PRX_SECCOMP=", "0");
         if (g_qemu[0]) ne[k++] = acat(a, "PRX_QEMU=", g_qemu);
+        if (g_proot[0]) ne[k++] = acat(a, "PRX_PROOT=", g_proot);
+        if (g_proot_tmp[0]) ne[k++] = acat(a, "PRX_PROOT_TMP=", g_proot_tmp);
+        if (g_proot_force[0]) ne[k++] = acat(a, "PRX_PROOT_FORCE=", g_proot_force);
+        if (g_proot_skip[0]) ne[k++] = acat(a, "PRX_PROOT_SKIP=", g_proot_skip);
         int has = 0;
         for (int i = 0; i<n; i++) if (envmatch(envp[i], "GLIBC_TUNABLES")) has = 1;
         if (!has && SECCOMP_ON()) ne[k++] = acat(a, "GLIBC_TUNABLES=", "glibc.pthread.rseq=0");
@@ -228,6 +249,174 @@ static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_ex
     ne[k] = NULL;
     for (int i = 0; i<k; i++) if (!ne[i]) return NULL;
     return ne;
+}
+static int is_go_elf(int fd, const u8*hd, const u8*ph, unsigned phes, unsigned phn) {
+    for (unsigned i = 0; i<phn; i++) {
+        const u8*p = ph+phes*i;
+        if (*(const u32*) p != 4) continue;
+        u64 fs = PH_FILESZ(p);
+        if (fs<12) continue;
+        u8 nb[4096];
+        long nn = pread_(fd, nb, (long)(fs>sizeof nb ? sizeof nb : fs), PH_OFF(p));
+        long pos = 0;
+        while (pos+12 <= nn) {
+            u32 namesz = *(const u32*)(nb+pos);
+            u32 descsz = *(const u32*)(nb+pos+4);
+            u32 ntype = *(const u32*)(nb+pos+8);
+            pos += 12;
+            if (namesz>(u32)(nn-pos)) break;
+            if (ntype == 4 && ((namesz == 4 && memcmp(nb+pos, "Go\0\0", 4) == 0) || (namesz == 3 && memcmp(nb+pos, "Go\0", 3) == 0))) return 1;
+            u64 step = (((u64)namesz+3)&~3ULL)+(((u64)descsz+3)&~3ULL);
+            if (step>(u64)(nn-pos)) break;
+            pos += (long) step;
+        }
+    }
+    u64 shoff = EH_SHOFF(hd);
+    unsigned shes = EH_SHES(hd), shn = EH_SHN(hd), shstr = EH_SHSTR(hd);
+    if (shoff && shes >= ELF_SHMIN && shes <= 128 && shn && shstr<shn) {
+        u8 sh[128];
+        if (pread_(fd, sh, (long) shes, shoff+(u64) shstr*shes) == (long) shes) {
+            u64 so = SH_OFF(sh), ss = SH_SZ(sh);
+            if (ss>10 && ss <= 65536) {
+                u8 sbuf[4096];
+                u8*heap = NULL;
+                u8*sb = sbuf;
+                if (ss>sizeof sbuf) {
+                    heap = malloc((size_t) ss);
+                    if (!heap) return 0;
+                    sb = heap;
+                }
+                long sn = pread_(fd, sb, (long) ss, so);
+                int hit = 0;
+                for (long pos = 0; pos<sn; ) {
+                    long e = pos;
+                    while (e<sn && sb[e]) e++;
+                    long len = e-pos;
+                    if ((len == 13 && memcmp(sb+pos, ".go.buildinfo", 13) == 0) ||
+                        (len == 10 && memcmp(sb+pos, ".gopclntab", 10) == 0) ||
+                        (len == 16 && memcmp(sb+pos, ".note.go.buildid", 16) == 0)) {
+                        hit = 1;
+                        break;
+                    }
+                    pos = e+1;
+                }
+                if (heap) free(heap);
+                if (hit) return 1;
+            }
+        }
+    }
+    if (shn == 0) {
+        for (unsigned i = 0; i<phn; i++) {
+            const u8*p = ph+phes*i;
+            if (*(const u32*) p == 1 && (PH_FLAGS(p)&2) && PH_FILESZ(p) >= 14) {
+                u8 mb[16];
+                if (pread_(fd, mb, 16, PH_OFF(p)) >= 14 && memcmp(mb, "\xff Go buildinf:", 14) == 0) return 1;
+            }
+        }
+    }
+    return 0;
+}
+static int proot_list_match(const char*list, const char*gp) {
+    if (!list || !list[0] || !gp || !gp[0]) return 0;
+    const char*bn = gp;
+    for (const char*s = gp; *s; s++) if (*s == '/') bn = s+1;
+    size_t gl = strlen(gp), bl = strlen(bn);
+    const char*q = list;
+    while (*q) {
+        const char*e = q;
+        while (*e && *e != ':') e++;
+        size_t tl = (size_t)(e-q);
+        if (tl) {
+            if (q[0] == '/') {
+                if (tl == gl && memcmp(gp, q, tl) == 0) return 1;
+            } else {
+                if (tl == bl && memcmp(bn, q, tl) == 0) return 1;
+            }
+        }
+        q = *e ? e+1 : e;
+    }
+    return 0;
+}
+static int val_has_root(const char*v) {
+    return g_rl && v && strncmp(v, g_root, g_rl) == 0 && (v[g_rl] == 0 || v[g_rl] == '/' || v[g_rl] == ':');
+}
+static char**mkenv_proot(struct ar*a, char*const envp[]) {
+    int n = 0;
+    while (envp && envp[n]) n++;
+    char**ne = am(a, (size_t)(n+4)*sizeof (char*));
+    if (!ne) return NULL;
+    int k = 0, has_ptmp = 0;
+    for (int i = 0; i<n; i++) {
+        const char*e = envp[i];
+        if (is_ours(e) || envmatch(e, "LD_LIBRARY_PATH")) continue;
+        if (envmatch(e, "GCONV_PATH") && val_has_root(e+11)) continue;
+        if (envmatch(e, "LOCPATH") && val_has_root(e+8)) continue;
+        if (envmatch(e, "TZDIR") && val_has_root(e+6)) continue;
+        if (envmatch(e, "TZ") && e[3] == ':' && val_has_root(e+4)) continue;
+        if (envmatch(e, "PROOT_TMP_DIR")) {
+            if (!e[14]) continue;
+            has_ptmp = 1;
+        }
+        ne[k++] = envp[i];
+    }
+    if (g_sess[0]) ne[k++] = acat(a, "PRX_SESSION=", g_sess);
+    if (!has_ptmp) ne[k++] = acat(a, "PROOT_TMP_DIR=", g_proot_tmp[0] ? g_proot_tmp : "/tmp");
+    ne[k] = NULL;
+    for (int i = 0; i<k; i++) if (!ne[i]) return NULL;
+    return ne;
+}
+static char**build_proot_argv(struct ar*a, const char*gp, char*const av[], int argc) {
+    char**nv = am(a, (size_t)(argc+2*g_nb+16)*sizeof (char*));
+    if (!nv) return NULL;
+    int k = 0;
+    nv[k++] = g_proot;
+    nv[k++] = "-r";
+    nv[k++] = g_root;
+    nv[k++] = "--link2symlink";
+    if (g_fake || (g_user && (g_pcr_ok ? g_pcr[C_EU] : g_cr[C_EU]) == 0)) nv[k++] = "-0";
+    for (int i = 0; i<g_nb; i++) {
+        if (g_bid[i] && (strcmp(g_bhost[i], "/dev/fd") == 0 ||
+                         strcmp(g_bhost[i], "/dev/stdin") == 0 ||
+                         strcmp(g_bhost[i], "/dev/stdout") == 0 ||
+                         strcmp(g_bhost[i], "/dev/stderr") == 0)) continue;
+        char st[256];
+        if (SC4(N_newfstatat, AT_FDCWD, g_bhost[i], st, 0) != 0) continue;
+        nv[k++] = "-b";
+        if (g_bid[i]) {
+            nv[k++] = g_bhost[i];
+        } else {
+            size_t hl = g_bhlen[i], gl = g_bindlen[i];
+            char*b = am(a, hl+1+gl+1);
+            if (!b) return NULL;
+            memcpy(b, g_bhost[i], hl);
+            b[hl] = ':';
+            memcpy(b+hl+1, g_bind[i], gl+1);
+            nv[k++] = b;
+        }
+    }
+    char cwd[PM], rbuf[PM];
+    const char*gcwd = "/";
+    long cn = sc(N_getcwd, (long) cwd, PM, 0, 0, 0, 0);
+    if (cn>0) {
+        const char*rb;
+        int ib;
+        if (hasroot(cwd)) {
+            gcwd = cwd+g_rl;
+            if (!*gcwd) gcwd = "/";
+        } else if ((rb = rev_bind(cwd, rbuf)) != NULL) {
+            gcwd = rb;
+        } else if ((ib = in_bind(cwd)) && g_bid[ib-1]) {
+            gcwd = cwd;
+        }
+    }
+    char*wcopy = acat(a, gcwd, "");
+    if (!wcopy) return NULL;
+    nv[k++] = "-w";
+    nv[k++] = wcopy;
+    nv[k++] = (char*) gp;
+    for (int j = 1; j<argc; j++) nv[k++] = av[j];
+    nv[k] = NULL;
+    return nv;
 }
 static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const envp[], const char**op, char***oa, char***oe) {
     int argc = 0;
@@ -321,7 +510,7 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
         unsigned phes = EH_PHES(hd), phn = EH_PHN(hd);
         char interp[256];
         char rpbuf[1024];
-        int have = 0;
+        int have = 0, is_go = 0;
         rpbuf[0] = 0;
         if (phes >= ELF_PHMIN && phes <= 64 && phn && phn <= 40) {
             u8 ph[64*40];
@@ -341,6 +530,9 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
                     break;
                 }
             }
+            if (have && pn >= (long)(phes*phn) && g_proot[0] && !g_qemu[0] && !proot_list_match(g_proot_skip, gp)) {
+                is_go = is_go_elf((int) fd, hd, ph, phes, phn);
+            }
         }
         sc(N_close, fd, 0, 0, 0, 0, 0);
         if (!have && g_rl) {
@@ -356,6 +548,16 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
                 gp = "/bin/true";
                 continue;
             }
+        }
+        if (g_proot[0] && !g_qemu[0] && !proot_list_match(g_proot_skip, gp) &&
+            (!have || is_go || proot_list_match(g_proot_force, gp))) {
+            exec_cred_prepare(h);
+            char**pv = build_proot_argv(a, gp, av, argc);
+            if (!pv) return (int) fail(ENOMEM);
+            *op = g_proot;
+            *oa = pv;
+            *oe = mkenv_proot(a, envp);
+            return*oe ? 0 : (int) fail(ENOMEM);
         }
         if (!have) {
             if (g_qemu[0]) {

@@ -7,6 +7,10 @@ static char g_shim[PM];
 static char g_libpath[LPM];
 static char g_loader[PM];
 static char g_qemu[PM];
+static char g_proot[PM];
+static char g_proot_tmp[PM];
+static char g_proot_force[1024];
+static char g_proot_skip[1024];
 #define BENV 16384
 static char g_bindenv[BENV];
 static int g_noargv0;
