@@ -165,14 +165,17 @@ static int sem_path(const char*name, char*out) {
     memcpy(out+13, name, n+1);
     return 0;
 }
-#define MAX_LOCAL_SEM 256
+/* Process-local table of mapped semaphores keyed by (dev, ino). A list has no
+   fixed capacity. Nodes come from malloc() outside sem_lk(), so the spinlock is
+   never held across an allocation. */
 struct prx_local_sem {
     void*addr;
     u64 dev;
     u64 ino;
     int refcnt;
+    struct prx_local_sem*next;
 };
-static struct prx_local_sem g_sems[MAX_LOCAL_SEM];
+static struct prx_local_sem*g_sems;
 static volatile int g_sem_lk;
 static void sem_lk(void) {
 #if defined(__aarch64__)
@@ -262,18 +265,24 @@ EXP void*sem_open(const char*name, int oflag, ...) {
                 fail(e);
                 return NULL;
             }
+            /* The 32-byte file is complete before it is published. Android SELinux can
+               deny link(2) (EACCES/EPERM); then the complete file is renamed into place
+               with RENAME_NOREPLACE, which never replaces an existing name and never
+               exposes a partly written file. Only when the kernel or filesystem lacks
+               that flag (ENOSYS/EINVAL) does the old O_CREAT|O_EXCL path run. */
+            int excl_create = 0, renamed = 0;
             long lr = SC5(N_linkat, AT_FDCWD, htmp, AT_FDCWD, hdst, 0);
-            SC3(N_unlinkat, AT_FDCWD, htmp, 0);
-            if (lr == 0) {
-                fd = tfd;
-            } else if (lr == -EEXIST) {
-                sc(N_close, tfd, 0, 0, 0, 0, 0);
-                if (oflag&O_EXCL) {
-                    fail(EEXIST);
-                    return NULL;
+            if (lr == -EACCES || lr == -EPERM) {
+                long rr = SC5(N_renameat2, AT_FDCWD, htmp, AT_FDCWD, hdst, RENAME_NOREPLACE);
+                if (rr == -ENOSYS || rr == -EINVAL) {
+                    excl_create = 1;
+                } else {
+                    renamed = (rr == 0);
+                    lr = rr;
                 }
-                fd = do_open(AT_FDCWD, b, O_RDWR|O_NOFOLLOW|O_CLOEXEC, 0);
-            } else if (lr == -EACCES || lr == -EPERM) {
+            }
+            if (!renamed) SC3(N_unlinkat, AT_FDCWD, htmp, 0);
+            if (excl_create) {
                 sc(N_close, tfd, 0, 0, 0, 0, 0);
                 fd = do_open(AT_FDCWD, b, O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, mode&0777);
                 if (fd >= 0) {
@@ -289,6 +298,15 @@ EXP void*sem_open(const char*name, int oflag, ...) {
                 } else {
                     return NULL;
                 }
+            } else if (lr == 0) {
+                fd = tfd;
+            } else if (lr == -EEXIST) {
+                sc(N_close, tfd, 0, 0, 0, 0, 0);
+                if (oflag&O_EXCL) {
+                    fail(EEXIST);
+                    return NULL;
+                }
+                fd = do_open(AT_FDCWD, b, O_RDWR|O_NOFOLLOW|O_CLOEXEC, 0);
             } else {
                 sc(N_close, tfd, 0, 0, 0, 0, 0);
                 fail((int)-lr);
@@ -306,10 +324,10 @@ EXP void*sem_open(const char*name, int oflag, ...) {
     u64 dev = *(const u64*) st;
     u64 ino = *(const u64*)(st+OFF_INO);
     sem_lk();
-    for (int i = 0; i<MAX_LOCAL_SEM; i++) {
-        if (g_sems[i].addr && g_sems[i].dev == dev && g_sems[i].ino == ino) {
-            g_sems[i].refcnt++;
-            void*addr = g_sems[i].addr;
+    for (struct prx_local_sem*p = g_sems; p; p = p->next) {
+        if (p->dev == dev && p->ino == ino) {
+            p->refcnt++;
+            void*addr = p->addr;
             sem_unlk();
             sc(N_close, fd, 0, 0, 0, 0, 0);
             return addr;
@@ -328,26 +346,31 @@ EXP void*sem_open(const char*name, int oflag, ...) {
         fail(ENOMEM);
         return NULL;
     }
+    struct prx_local_sem*node = malloc(sizeof *node);
+    if (!node) {
+        if (!real_munmap) real_munmap = nextsym("munmap");
+        if (real_munmap) real_munmap(addr, 32);
+        fail(ENOMEM);
+        return NULL;
+    }
+    node->addr = addr;
+    node->dev = dev;
+    node->ino = ino;
+    node->refcnt = 1;
     sem_lk();
-    for (int i = 0; i<MAX_LOCAL_SEM; i++) {
-        if (g_sems[i].addr && g_sems[i].dev == dev && g_sems[i].ino == ino) {
-            g_sems[i].refcnt++;
-            void*existing = g_sems[i].addr;
+    for (struct prx_local_sem*p = g_sems; p; p = p->next) {
+        if (p->dev == dev && p->ino == ino) {
+            p->refcnt++;
+            void*existing = p->addr;
             sem_unlk();
+            free(node);
             if (!real_munmap) real_munmap = nextsym("munmap");
             if (real_munmap) real_munmap(addr, 32);
             return existing;
         }
     }
-    for (int i = 0; i<MAX_LOCAL_SEM; i++) {
-        if (!g_sems[i].addr) {
-            g_sems[i].addr = addr;
-            g_sems[i].dev = dev;
-            g_sems[i].ino = ino;
-            g_sems[i].refcnt = 1;
-            break;
-        }
-    }
+    node->next = g_sems;
+    g_sems = node;
     sem_unlk();
     return addr;
 }
@@ -356,17 +379,18 @@ EXP int sem_close(void*sem) {
     static int (*real_munmap)(void*, size_t);
     if (!sem) return (int) fail(EINVAL);
     sem_lk();
-    for (int i = 0; i<MAX_LOCAL_SEM; i++) {
-        if (g_sems[i].addr == sem) {
-            g_sems[i].refcnt--;
-            if (g_sems[i].refcnt <= 0) {
-                g_sems[i].addr = NULL;
+    for (struct prx_local_sem**pp = &g_sems; *pp; pp = &(*pp)->next) {
+        struct prx_local_sem*n = *pp;
+        if (n->addr == sem) {
+            if (--n->refcnt > 0) {
                 sem_unlk();
-                if (!real_munmap) real_munmap = nextsym("munmap");
-                if (real_munmap) real_munmap(sem, 32);
                 return 0;
             }
+            *pp = n->next;
             sem_unlk();
+            if (!real_munmap) real_munmap = nextsym("munmap");
+            if (real_munmap) real_munmap(sem, 32);
+            free(n);
             return 0;
         }
     }

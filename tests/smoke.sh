@@ -14,6 +14,9 @@ else
 fi
 export HOME="$T/home"
 unset PRX_HOME XDG_DATA_HOME
+# hermetic: never read the caller's proot-force.conf or inherit prx knobs from the caller's shell
+export XDG_CONFIG_HOME="$T/xdg"
+unset PRX_KEEP PRX_QEMU PRX_PROOT PRX_PROOT_FORCE PRX_PROOT_PRESET PRX_PROOT_SKIP PROOT_TMP_DIR
 pass=0
 ok()   { pass=$((pass+1)); echo "ok   - $1"; }
 fail() { echo "FAIL - $1" >&2; exit 1; }
@@ -26,10 +29,12 @@ for w in PRX_KEEP PRX_QEMU=pemu PEMU_JIT PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR '\-\-sh
   "$PRX" help | grep -q -e "$w" || fail "help does not mention $w"
 done
 ok "help documents every option and environment variable"
-for w in PRX_KEEP PEMU_JIT PRX_QEMU QEMU_CPU PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR PRX_HOME; do
+for w in PRX_KEEP PEMU_JIT PRX_QEMU QEMU_CPU PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR PRX_HOME PRX_PROOT_FORCE PRX_PROOT_NODEREF PRX_PROOT_TMP; do
   grep -q -e "$w" "$HERE/man/prx.1" || fail "man page does not mention $w"
 done
 ok "man page documents the environment variables"
+lim="$(awk '/^\.SH LIMITATIONS/ {f=1; next} /^\.SH / {f=0} f' "$HERE/man/prx.1")"
+echo "$lim" | grep -qF 'no\-root\-id' && echo "$lim" | grep -qF sudo && ok "man page LIMITATIONS: --no-root-id and sudo under proot" || fail "man page LIMITATIONS: --no-root-id and sudo under proot"
 # the shim compiles standalone, with and without seccomp support
 "${CC:-cc}" -fsyntax-only -w -ffreestanding "$HERE/src/prx.c" 2>/dev/null && ok "shim compiles standalone"
 "${CC:-cc}" -fsyntax-only -Wall -Werror=implicit-function-declaration -Wno-unused-function -ffreestanding -DPRX_NO_SECCOMP "$HERE/src/prx.c" 2>/dev/null && ok "shim compiles with -DPRX_NO_SECCOMP"
@@ -423,6 +428,167 @@ grep -q "PRX_PROOT executable not found" "$T/err" && ok "PRX_PROOT rejects nonex
 
 "$PRX" remove tw >/dev/null 2>&1
 fi
+
+# ---- proot contract: PRX_PROOT_NODEREF, PRX_PROOT_TMP, -e PRX_PROOT_FORCE merge ----
+# prx builds the launch environment and then runs it. These checks read the words it hands
+# to 'env -i' (bash -x). The loader of each rootfs is a file that cannot be executed, so the
+# launch fails at once and no guest code runs.
+SH_BIN="$(command -v sh)"
+PRESET='bun:uv:uvx:ruff:yazi:hx:helix:mise:zellij:zig:zls'
+mkdir -p "$T/mock" "$T/xdg/prx" "$T/tmpx" "$T/ptd"
+mkmock() {  # FILE LINE...: stand-in proot whose --help prints the given lines
+  local f="$1"; shift
+  {
+    printf '#!%s\n' "$SH_BIN"
+    printf '%s\n' "cat <<'HELP'" "$@" HELP
+  } > "$f"
+  chmod +x "$f"
+}
+mkroot() {  # NAME LOADER...: rootfs with loaders that cannot run
+  local r="$HOME/.local/share/prx/rootfs/$1" l
+  shift
+  mkdir -p "$r/lib" "$r/bin" "$r/root"
+  for l in "$@"; do printf 'stub\n' > "$r/lib/$l"; done
+  printf '#!%s\n' "$SH_BIN" > "$r/bin/sh"; chmod +x "$r/bin/sh"
+}
+nlaunch() {  # NAME PROOT [login options]: the words prx passes to 'env -i' for one launch
+  local n="$1" pr="$2"; shift 2
+  PRX_PROOT="$pr" PRX_OPEN_AUTO=0 bash -x "$PRX" login "$n" --no-seccomp "$@" -- true 2>&1 >/dev/null \
+    | { grep -F ' env -i ' || true; } | tr ' ' '\n'
+}
+mkmock "$T/mock/proot-nd" "proot 5.1.107.101 (mock)" "  -b *host_path*:*guest_location!*  bind, no dereference" "  ! character: a trailing ! disables dereferencing"
+mkmock "$T/mock/proot-bang" "proot 5.1.107.101 (mock)" "  ! character: a trailing ! disables dereferencing"
+mkmock "$T/mock/proot-plain" "proot 5.1.107.101 (mock)" "  -b *host_path*:*guest_location*  bind host_path to guest_location"
+mkroot pn ld-linux-x86-64.so.2 ld-linux-aarch64.so.1
+
+w="$(nlaunch pn "$T/mock/proot-nd")"
+if echo "$w" | grep -qxF 'PRX_PROOT_NODEREF=1'; then ok "PRX_PROOT_NODEREF=1 when proot --help shows guest_location!"; else fail "PRX_PROOT_NODEREF=1 when proot --help shows guest_location! ($w)"; fi
+w="$(nlaunch pn "$T/mock/proot-bang")"
+if echo "$w" | grep -qxF 'PRX_PROOT_NODEREF=1'; then ok "PRX_PROOT_NODEREF=1 when proot --help shows '! character'"; else fail "PRX_PROOT_NODEREF=1 when proot --help shows '! character' ($w)"; fi
+w="$(nlaunch pn "$T/mock/proot-plain")"
+if echo "$w" | grep -qE '^PRX_PROOT=' && ! echo "$w" | grep -q '^PRX_PROOT_NODEREF='; then ok "PRX_PROOT_NODEREF unset for an upstream-style proot"; else fail "PRX_PROOT_NODEREF unset for an upstream-style proot ($w)"; fi
+
+w="$(TMPDIR="$T/tmpx" nlaunch pn "$T/mock/proot-plain")"
+if echo "$w" | grep -qxF "PRX_PROOT_TMP=$T/tmpx"; then ok "PRX_PROOT_TMP passed with proot (from TMPDIR)"; else fail "PRX_PROOT_TMP passed with proot (from TMPDIR) ($w)"; fi
+w="$(PROOT_TMP_DIR="$T/ptd" TMPDIR="$T/tmpx" nlaunch pn "$T/mock/proot-nd")"
+if echo "$w" | grep -qxF "PRX_PROOT_TMP=$T/ptd"; then ok "PROOT_TMP_DIR takes precedence for PRX_PROOT_TMP"; else fail "PROOT_TMP_DIR takes precedence for PRX_PROOT_TMP ($w)"; fi
+w="$(TMPDIR="$T/tmpx" nlaunch pn "$T/mock/proot-nd" --no-proot-fallback)"
+if echo "$w" | grep -qxF "PRX_PROOT_TMP=$T/tmpx"; then ok "PRX_PROOT_TMP passed under --no-proot-fallback"; else fail "PRX_PROOT_TMP passed under --no-proot-fallback ($w)"; fi
+if echo "$w" | grep -qE '^PRX_PROOT(_NODEREF)?='; then fail "--no-proot-fallback still sets proot variables ($w)"; else ok "--no-proot-fallback sets no proot variables"; fi
+
+# QEMU sessions run the guest through qemu, not proot: no proot variables at all
+mkroot pq ld-linux.so.2
+printf '#!%s\nexit 0\n' "$SH_BIN" > "$T/qstub"; chmod +x "$T/qstub"
+cp "$SHIMSO" "$HOME/.local/share/prx/lib/libprx-i386.so"
+w="$(PRX_QEMU="$T/qstub" TMPDIR="$T/tmpx" nlaunch pq "$T/mock/proot-nd")"
+if echo "$w" | grep -q '^PRX_QEMU=' && ! echo "$w" | grep -qE '^PRX_PROOT(_TMP|_NODEREF|_FORCE)?='; then ok "QEMU session gets no proot variables"; else fail "QEMU session gets no proot variables ($w)"; fi
+
+# -e PRX_PROOT_FORCE: one merged value (preset, proot-force.conf, host value, -e value; duplicates removed)
+printf '%s\n' '# user list' '' '  confentry   # trailing comment' > "$T/xdg/prx/proot-force.conf"
+w="$(nlaunch pn "$T/mock/proot-plain" -e PRX_PROOT_FORCE=mytool:bun:confentry)"
+if [ "$(echo "$w" | grep -c '^PRX_PROOT_FORCE=')" = 1 ] && echo "$w" | grep -qxF "PRX_PROOT_FORCE=$PRESET:confentry:mytool"; then ok "-e PRX_PROOT_FORCE merges with preset and proot-force.conf, passed once"; else fail "-e PRX_PROOT_FORCE merges with preset and proot-force.conf, passed once ($w)"; fi
+w="$(PRX_PROOT_FORCE=hostent nlaunch pn "$T/mock/proot-plain" -e PRX_PROOT_FORCE=)"
+if [ "$(echo "$w" | grep -c '^PRX_PROOT_FORCE=')" = 1 ] && echo "$w" | grep -qxF 'PRX_PROOT_FORCE='; then ok "-e PRX_PROOT_FORCE= clears preset, proot-force.conf and the host value"; else fail "-e PRX_PROOT_FORCE= clears preset, proot-force.conf and the host value ($w)"; fi
+w="$(PRX_PROOT_FORCE=hostent nlaunch pn "$T/mock/proot-plain")"
+if echo "$w" | grep -qxF "PRX_PROOT_FORCE=$PRESET:confentry:hostent"; then ok "host PRX_PROOT_FORCE still merges with preset and proot-force.conf"; else fail "host PRX_PROOT_FORCE still merges with preset and proot-force.conf ($w)"; fi
+w="$(nlaunch pn "$T/mock/proot-plain" --no-proot-fallback -e PRX_PROOT_FORCE=mytool)"
+if [ "$(echo "$w" | grep -c '^PRX_PROOT_FORCE=')" = 1 ] && echo "$w" | grep -qxF 'PRX_PROOT_FORCE=mytool'; then ok "-e PRX_PROOT_FORCE passed unchanged without proot fallback"; else fail "-e PRX_PROOT_FORCE passed unchanged without proot fallback ($w)"; fi
+
+# install must not replace the guest's ldconfig with a stub
+mkdir -p "$T/fsl/etc" "$T/fsl/usr/sbin"
+echo test > "$T/fsl/etc/os-release"; echo REAL-LDCONFIG > "$T/fsl/usr/sbin/ldconfig"
+tar -C "$T/fsl" -czf "$T/fsl.tar.gz" .
+"$PRX" install tl "$T/fsl.tar.gz" >/dev/null 2>&1 || fail "install tl (ldconfig case)"
+lc="$HOME/.local/share/prx/rootfs/tl/usr/sbin/ldconfig"
+if [ "$(cat "$lc")" = REAL-LDCONFIG ] && [ ! -e "$lc.REAL" ]; then ok "install leaves ldconfig untouched (no stub, no .REAL)"; else fail "install leaves ldconfig untouched (no stub, no .REAL)"; fi
+"$PRX" remove tl >/dev/null 2>&1
+
+# prx_reap(): a PRX_SESSION tracer and its traced child (which carries the same session) both die,
+# and a process of another session survives. The child is ptrace-stopped at its exec, like a guest.
+proc_alive() {  # PID: true while PID exists and is not a zombie
+  local l
+  { read -r l < "/proc/$1/stat"; } 2>/dev/null || return 1
+  l="${l##*) }"
+  [ "${l%% *}" != Z ] && [ "${l%% *}" != X ]
+}
+sed -n '/^prx_session() {/,/^}/p; /^prx_proc_rel() {/,/^}/p; /^prx_reap() {/,/^}/p' "$PRX" > "$T/reap.sh"
+cat > "$T/tracer.c" <<'CEOF'
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/ptrace.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+extern char **environ;
+/* tracer PIDFILE SLEEP [clean]: forks a child that is ptrace-stopped at its exec (with an empty
+   environment when "clean" is given), then waits forever */
+int main(int argc, char **argv) {
+    char tmp[4096];
+    FILE *f;
+    pid_t c;
+    int st = 0;
+    if (argc < 3) return 2;
+    c = fork();
+    if (c < 0) return 2;
+    if (c == 0) {
+        if (ptrace(PTRACE_TRACEME, 0, 0, 0) != 0) _exit(3);
+        char *clean[] = { 0 };
+        execle(argv[2], argv[2], "1000", (char *) 0, argc > 3 ? clean : environ);
+        _exit(4);
+    }
+    if (waitpid(c, &st, 0) != c || !WIFSTOPPED(st)) return 3;
+    snprintf(tmp, sizeof tmp, "%s.tmp", argv[1]);
+    f = fopen(tmp, "w");
+    if (!f) return 2;
+    fprintf(f, "%d %d\n", (int) getpid(), (int) c);
+    fclose(f);
+    if (rename(tmp, argv[1]) != 0) return 2;
+    for (;;) pause();
+}
+CEOF
+# reap_case [clean]: sets reap_res to ok/fail, or leaves it at skip
+reap_case() {
+  local clean="${1:-}" tok rroot slp op="" tp tracer_pid child_pid child_tracer envok
+  tok="reap$$.$RANDOM"; rroot="$T/reap-root"; slp="$(command -v sleep)"
+  mkdir -p "$rroot"; rm -f "$T/tracer.pid"
+  env -i PRX_SESSION="$tok" "$T/tracer" "$T/tracer.pid" "$slp" $clean & tp=$!
+  for _ in $(seq 1 60); do [ -s "$T/tracer.pid" ] && break; kill -0 "$tp" 2>/dev/null || break; sleep 0.05; done
+  if [ -s "$T/tracer.pid" ]; then
+    read -r tracer_pid child_pid < "$T/tracer.pid"
+    env -i PRX_SESSION="other.$tok" "$slp" 600 & op=$!
+    child_tracer="$(awk '/^TracerPid:/ {print $2}' "/proc/$child_pid/status" 2>/dev/null || true)"
+    envok=0
+    if [ -n "$clean" ]; then
+      tr '\0' '\n' < "/proc/$child_pid/environ" | grep -q '^PRX_SESSION=' || envok=1
+    else
+      tr '\0' '\n' < "/proc/$child_pid/environ" | grep -qxF "PRX_SESSION=$tok" && envok=1
+    fi
+    if [ "$child_tracer" = "$tracer_pid" ] && [ "$envok" = 1 ]; then
+      ( unset PRX_KEEP; . "$T/reap.sh"; prx_reap "$tok" "$rroot" 0 )
+      if proc_alive "$tracer_pid" || proc_alive "$child_pid" || ! proc_alive "$op"; then reap_res=fail; else reap_res=ok; fi
+    fi
+    kill -KILL "$tracer_pid" "$child_pid" "$op" 2>/dev/null || true
+  fi
+  kill -KILL "$tp" 2>/dev/null || true
+  wait "$tp" 2>/dev/null || true
+  if [ -n "$op" ]; then wait "$op" 2>/dev/null || true; fi
+}
+reap_report() {  # MSG
+  case "$reap_res" in
+  ok)   ok "$1" ;;
+  fail) fail "$1" ;;
+  *)    ok "prx_reap tracer/tracee: skipped (no C compiler or ptrace attach not permitted)" ;;
+  esac
+}
+have_tracer=0
+[ -n "$CCB" ] && "$CCB" -w -o "$T/tracer" "$T/tracer.c" 2>"$T/err" && have_tracer=1
+reap_res=skip; [ "$have_tracer" = 1 ] && reap_case
+reap_report "prx_reap kills a PRX_SESSION tracer and its traced child, and spares other sessions"
+reap_res=skip; [ "$have_tracer" = 1 ] && reap_case clean
+reap_report "prx_reap kills a traced child that dropped PRX_SESSION (tracer held back until tracees die)"
+
+"$PRX" remove pn >/dev/null 2>&1 || true
+"$PRX" remove pq >/dev/null 2>&1 || true
 
 "$PRX" remove t1 >/dev/null 2>&1 && "$PRX" remove t2 >/dev/null 2>&1
 [ "$("$PRX" list)" = "(no rootfs installed yet)" ] || [ -z "$("$PRX" list | grep -E '^t[12]$')" ] && ok "remove"

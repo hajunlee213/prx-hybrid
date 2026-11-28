@@ -56,6 +56,7 @@
 #define N_fstatfs 44
 #define N_ioctl 29
 #define N_fcntl 25
+#define N_inotify_add_watch 27
 #define OFF_UID 24
 #define OFF_NLINK 20
 #define OFF_INO 8
@@ -115,6 +116,24 @@
 #define N_getrandom 318
 #define N_memfd_create 319
 #define N_statx 332
+#define N_inotify_add_watch 254
+/* legacy non-*at entry points (no aarch64 equivalent) */
+#define N_open 2
+#define N_stat 4
+#define N_lstat 6
+#define N_access 21
+#define N_mkdir 83
+#define N_rmdir 84
+#define N_creat 85
+#define N_link 86
+#define N_unlink 87
+#define N_symlink 88
+#define N_readlink 89
+#define N_chmod 90
+#define N_chown 92
+#define N_lchown 94
+#define N_rename 82
+#define N_mknod 133
 #define OFF_UID 28
 #define OFF_NLINK 16
 #define OFF_INO 8
@@ -179,6 +198,24 @@
 #define N_memfd_create 356
 #define N_statx 383
 #define N_utimensat_time64 412
+#define N_inotify_add_watch 292
+/* legacy non-*at entry points (i386 numbers differ from x86_64) */
+#define N_open 5
+#define N_creat 8
+#define N_link 9
+#define N_unlink 10
+#define N_mknod 14
+#define N_chmod 15
+#define N_lchown 16
+#define N_access 33
+#define N_rename 38
+#define N_mkdir 39
+#define N_rmdir 40
+#define N_symlink 83
+#define N_readlink 85
+#define N_stat 106
+#define N_lstat 107
+#define N_chown 182
 #define MODE_OFF 16
 #define OFF_UID 24
 #define OFF_NLINK 20
@@ -188,3 +225,4 @@
 #endif
 #define N_openat2 437
 #define N_faccessat2 439
+#define N_fchmodat2 452

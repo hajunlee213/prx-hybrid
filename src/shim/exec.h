@@ -24,7 +24,7 @@ static char*acat(struct ar*a, const char*k, const char*v) {
     return d;
 }
 static int is_ours(const char*e) {
-    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_TRACE") || envmatch(e, "PRX_SESSION") || envmatch(e, "PRX_PROOT") || envmatch(e, "PRX_PROOT_TMP") || envmatch(e, "PRX_PROOT_FORCE") || envmatch(e, "PRX_PROOT_SKIP") || envmatch(e, "PRX_PROOT_FLAGS");
+    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_TRACE") || envmatch(e, "PRX_SESSION") || envmatch(e, "PRX_PROOT") || envmatch(e, "PRX_PROOT_TMP") || envmatch(e, "PRX_PROOT_FORCE") || envmatch(e, "PRX_PROOT_SKIP") || envmatch(e, "PRX_PROOT_FLAGS") || envmatch(e, "PRX_PROOT_NODEREF");
 }
 #if defined(__i386__)
 /* ELF32 (the only class an i386 guest can run) */
@@ -249,6 +249,7 @@ static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_ex
             const char*es = eff_str_val(envp, "PRX_PROOT_SKIP", g_proot_skip);
             if (ep[0]) ne[k++] = acat(a, "PRX_PROOT=", ep);
             if (g_proot_tmp[0]) ne[k++] = acat(a, "PRX_PROOT_TMP=", g_proot_tmp);
+            if (g_proot_noderef) ne[k++] = acat(a, "PRX_PROOT_NODEREF=", "1");
             if (ef[0]) ne[k++] = acat(a, "PRX_PROOT_FORCE=", ef);
             if (es[0]) ne[k++] = acat(a, "PRX_PROOT_SKIP=", es);
             if (g_proot_flags[0]) ne[k++] = acat(a, "PRX_PROOT_FLAGS=", g_proot_flags);
@@ -527,10 +528,17 @@ static char**mkenv_proot(struct ar*a, char*const envp[]) {
     while (envp && envp[n]) n++;
     char**ne = am(a, (size_t)(n+4)*sizeof (char*));
     if (!ne) return NULL;
+    /* proot's temp dir: g_proot_tmp, else a writable TMPDIR, else /tmp (works for dynamic PRX_PROOT too) */
+    const char*ptmp = g_proot_tmp;
+    if (!ptmp[0]) {
+        const char*td = env_get(envp, "TMPDIR");
+        ptmp = (td && td[0] && SC3(N_faccessat, AT_FDCWD, td, 2) == 0) ? td : "/tmp";
+    }
     int k = 0, has_ptmp = 0;
     for (int i = 0; i<n; i++) {
         const char*e = envp[i];
-        if (is_ours(e) || envmatch(e, "LD_LIBRARY_PATH")) continue;
+        /* BASH_ENV: the argv[0]-preserving "bash -c" wrapper must not source it before the target runs */
+        if (is_ours(e) || envmatch(e, "LD_LIBRARY_PATH") || envmatch(e, "BASH_ENV")) continue;
         if (envmatch(e, "GCONV_PATH") && val_has_root(e+11)) {
             char*s = strip_root_segs(a, e+11);
             if (!s) return NULL;
@@ -558,7 +566,7 @@ static char**mkenv_proot(struct ar*a, char*const envp[]) {
         ne[k++] = envp[i];
     }
     if (g_sess[0]) ne[k++] = acat(a, "PRX_SESSION=", g_sess);
-    if (!has_ptmp) ne[k++] = acat(a, "PROOT_TMP_DIR=", g_proot_tmp[0] ? g_proot_tmp : "/tmp");
+    if (!has_ptmp) ne[k++] = acat(a, "PROOT_TMP_DIR=", ptmp);
     ne[k] = NULL;
     for (int i = 0; i<k; i++) if (!ne[i]) return NULL;
     return ne;
@@ -628,7 +636,7 @@ static char**build_proot_argv(struct ar*a, const char*proot_bin, const char*gp, 
             nv[k++] = idbuf;
         }
     }
-    /* Pass 1: user binds first (sub-binds before /proc or /sys) with '!' no-dereference */
+    /* Pass 1: user binds first (sub-binds before /proc or /sys); '!' (no-dereference) only on Termux proot */
     for (int i = g_builtin_nb; i<g_nb; i++) {
         char st[256];
         if (SC4(N_newfstatat, AT_FDCWD, g_bhost[i], st, 0) != 0) continue;
@@ -638,8 +646,9 @@ static char**build_proot_argv(struct ar*a, const char*proot_bin, const char*gp, 
         memcpy(b, g_bhost[i], hl);
         b[hl] = ':';
         memcpy(b+hl+1, g_bind[i], gl);
-        b[hl+1+gl] = '!';
-        b[hl+1+gl+1] = 0;
+        size_t bl = hl+1+gl;
+        if (g_proot_noderef) b[bl++] = '!';
+        b[bl] = 0;
         nv[k++] = "-b";
         nv[k++] = b;
     }
@@ -817,6 +826,16 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
             if (!interp) return (int) fail(ENOMEM);
             memcpy(interp, hd+s, (size_t)(i-s));
             interp[i-s] = 0;
+            /* Host script in an identity bind whose interpreter exists only on the host (e.g.
+               /data/data/com.termux/files/usr/bin/bash): the guest rootfs cannot run it, so let the
+               kernel run the script natively. av is still the argv of the pending exec of gp here,
+               which is exactly what the kernel would receive. */
+            if (from_user_id && !guest_exec_exists(interp, NULL) && SC3(N_faccessat, AT_FDCWD, interp, X_OK) == 0) {
+                *op = h;
+                *oa = av;
+                *oe = mkenv(a, envp, 1, gp);
+                return*oe ? 0 : (int) fail(ENOMEM);
+            }
             while (i<hn && (hd[i] == ' ' || hd[i] == '\t')) i++;
             s = i;
             while (i<hn && hd[i] != '\n') i++;
@@ -996,15 +1015,111 @@ static int exec_hostpath(const char*hp, char*const argv[], char*const envp[]) {
     }
     return do_execve(g, argv, envp);
 }
+/* AT_SYMLINK_NOFOLLOW: is the final component of this host path a symlink (not followed) */
+static int path_is_symlink(const char*hp) {
+    char st[256];
+    if (SC4(N_newfstatat, AT_FDCWD, hp, st, AT_SYMLINK_NOFOLLOW) != 0) return 0;
+    return ((*(const u32*)(st+MODE_OFF)) & 0170000) == 0120000;
+}
+static int guest_is_symlink(const char*gp) {
+    char hb[PM];
+    const char*h;
+    if (tr(AT_FDCWD, gp, hb, 0, &h)<0) return 0;
+    return path_is_symlink(h);
+}
+/* execveat(AT_EMPTY_PATH) / fexecve() on an fd with no usable host path (memfd_create, deleted file).
+   A guest dynamic ELF runs through its guest loader on /proc/self/fd/<fd>; anything else (static,
+   non-ELF, host binary) is handed unchanged to the kernel's execveat(2) on the fd. */
+static int exec_fd(int dirfd, char*const argv[], char*const envp[], int flags) {
+    struct ar a;
+    a.n = 0;
+    u8 hd[64], ph[4096];
+    char interp[256], rpbuf[1024], lb[PM];
+    const char*lh = NULL;
+    rpbuf[0] = 0;
+    int argc = 0;
+    while (argv && argv[argc]) argc++;
+    if (g_rl && !g_qemu[0] && pread_(dirfd, hd, sizeof hd, 0) == (long) sizeof hd &&
+        hd[0] == 0x7f && hd[1] == 'E' && hd[2] == 'L' && hd[3] == 'F' && hd[4] == ELF_CLASS) {
+        u64 phoff = EH_PHOFF(hd);
+        unsigned phes = EH_PHES(hd), phn = EH_PHN(hd);
+        if (phes >= ELF_PHMIN && phes <= 64 && phn && phn <= 64 && (size_t) phes*phn <= sizeof ph &&
+            pread_(dirfd, ph, (long)(phes*phn), phoff) == (long)(phes*phn)) {
+            int have = 0;
+            for (unsigned i = 0; i<phn; i++) {
+                const u8*p = ph+phes*i;
+                if (*(const u32*) p != 3) continue;
+                u64 off = PH_OFF(p), sz = PH_FILESZ(p);
+                if (sz>0 && sz<sizeof interp && pread_(dirfd, interp, (long) sz, off) == (long) sz) {
+                    interp[sz] = 0;
+                    have = 1;
+                }
+                break;
+            }
+            if (have && tr(AT_FDCWD, interp, lb, 1, &lh) == 0 && SC3(N_faccessat, AT_FDCWD, lh, X_OK) == 0) {
+                elf_runpath(dirfd, ph, phes, phn, rpbuf, sizeof rpbuf);
+                if (g_loader[0]) lh = g_loader;
+                char**nv = am(&a, (size_t)(argc+8)*sizeof (char*));
+                char*fp = am(&a, 32);
+                if (!nv || !fp) {
+                    afree(&a);
+                    return (int) fail(ENOMEM);
+                }
+                fdpath(fp, dirfd);
+                /* ld.so reopens /proc/self/fd/<fd>; Android SELinux denies that for a memfd.
+                   Probe first so the caller gets an error instead of ld.so dying after execve */
+                long pr = SC4(N_openat, AT_FDCWD, fp, O_RDONLY|O_CLOEXEC, 0);
+                if (pr<0) goto raw;
+                sc(N_close, pr, 0, 0, 0, 0, 0);
+                int k = 0;
+                nv[k++] = (char*) lh;
+                nv[k++] = "--library-path";
+                nv[k++] = (char*) build_libpath(&a, rpbuf);
+                if (!g_noargv0) {
+                    nv[k++] = "--argv0";
+                    nv[k++] = argc ? argv[0] : fp;
+                }
+                nv[k++] = fp;
+                for (int j = 1; j<argc; j++) nv[k++] = argv[j];
+                nv[k] = NULL;
+                char**ev = mkenv(&a, envp, 0, NULL);
+                if (!ev) {
+                    afree(&a);
+                    return (int) fail(ENOMEM);
+                }
+                /* ld.so opens /proc/self/fd/<fd> after execve(): the fd must not be close-on-exec */
+                long fl = SC3(N_fcntl, dirfd, 1, 0);
+                SC3(N_fcntl, dirfd, 2, 0);
+                long r = SC3(N_execve, lh, nv, ev);
+                if (fl >= 0) SC3(N_fcntl, dirfd, 2, fl);
+                afree(&a);
+                return (int) ret(r);
+            }
+        }
+    }
+    /* static, non-ELF or host binary: the kernel runs the fd itself with the native environment */
+raw:;
+    char**ev = mkenv(&a, envp, 1, NULL);
+    if (!ev) {
+        afree(&a);
+        return (int) fail(ENOMEM);
+    }
+    long r = SC5(N_execveat, dirfd, "", argv, ev, flags);
+    afree(&a);
+    return (int) ret(r);
+}
 EXP int execveat(int dirfd, const char*pathname, char*const argv[], char*const envp[], int flags) {
     char abs_path[PM];
     char fd_path[32];
-    int empty = (flags&0x1000) && (!pathname || !*pathname);
+    int empty = (flags&AT_EMPTY_PATH) && (!pathname || !*pathname);
+    int nofollow = (flags&AT_SYMLINK_NOFOLLOW) != 0;
     if (!empty && !pathname) return (int) fail(EFAULT);
-    if (!empty && pathname && pathname[0] == '/') {
+    if (!empty && pathname[0] == '/') {
+        if (nofollow && guest_is_symlink(pathname)) return (int) fail(ELOOP);
         return do_execve(pathname, argv, envp);
     }
     if (!empty && dirfd == AT_FDCWD) {
+        if (nofollow && guest_is_symlink(pathname)) return (int) fail(ELOOP);
         return do_execve(pathname, argv, envp);
     }
     if (dirfd<0) return (int) fail(EBADF);
@@ -1013,11 +1128,19 @@ EXP int execveat(int dirfd, const char*pathname, char*const argv[], char*const e
     if (n<0) return (int) fail((int)-n);
     if (n>0) {
         abs_path[n] = 0;
-        if (empty) return exec_hostpath(abs_path, argv, envp);
+        if (empty) {
+            /* readlink of a memfd / deleted file is "/memfd:x (deleted)" or a path that is gone */
+            int special = (n>=7 && memcmp(abs_path, "/memfd:", 7) == 0) ||
+                          (n>=10 && memcmp(abs_path+n-10, " (deleted)", 10) == 0) ||
+                          SC3(N_faccessat, AT_FDCWD, abs_path, 0) != 0;
+            if (special) return exec_fd(dirfd, argv, envp, flags);
+            return exec_hostpath(abs_path, argv, envp);
+        }
         abs_path[n] = '/';
         size_t len = strlen(pathname);
         if ((size_t) n+1+len<PM) {
             memcpy(abs_path+n+1, pathname, len+1);
+            if (nofollow && path_is_symlink(abs_path)) return (int) fail(ELOOP);
             return exec_hostpath(abs_path, argv, envp);
         }
         return (int) fail(ENAMETOOLONG);
@@ -1234,14 +1357,28 @@ EXP int posix_spawn_file_actions_destroy(void*fa) {
     if (!real) real = nextsym("posix_spawn_file_actions_destroy");
     return real ? real(fa) : ENOSYS;
 }
+/* relative path under the guest dir a previous file action left as cwd -> guest path (tr() canonicalises) */
+static int sfa_join(char*out, size_t cap, const char*dir, const char*rel) {
+    size_t dl = strlen(dir), rl = strlen(rel);
+    size_t slash = (dl && dir[dl-1] != '/') ? 1 : 0;
+    if (dl+slash+rl >= cap) return -1;
+    memcpy(out, dir, dl);
+    if (slash) out[dl] = '/';
+    memcpy(out+dl+slash, rel, rl+1);
+    return 0;
+}
 EXP int posix_spawn_file_actions_addchdir_np(void*fa, const char*path) {
     static int (*real)(void*, const char*);
     if (!real) real = nextsym("posix_spawn_file_actions_addchdir_np");
     if (!real) return ENOSYS;
     if (path && g_rl) {
-        char hb[PM], rbuf[PM];
-        const char*h;
-        if (tr(AT_FDCWD, path, hb, 1, &h)<0) return geterr();
+        char hb[PM], rbuf[PM], cur[PM], joined[PM];
+        const char*h, *p = path;
+        if (path[0] != '/' && sfa_get(fa, cur, sizeof cur)) {
+            if (sfa_join(joined, sizeof joined, cur, path)<0) return ENAMETOOLONG;
+            p = joined;
+        }
+        if (tr(AT_FDCWD, p, hb, 1, &h)<0) return geterr();
         const char*gcwd = host_to_guest_dir(h, rbuf);
         if (gcwd) sfa_set(fa, gcwd);
         return real(fa, h);
@@ -1270,14 +1407,15 @@ EXP int posix_spawn_file_actions_addopen(void*fa, int fd, const char*path, int o
     if (!real) real = nextsym("posix_spawn_file_actions_addopen");
     if (!real) return ENOSYS;
     if (path && g_rl) {
-        char tmp[PM];
-        if (path[0] == '/' || !sfa_get(fa, tmp, sizeof tmp)) {
-            char hb[PM];
-            const char*h;
-            int fol = !((oflag&O_NOFOLLOW) || ((oflag&(O_CREAT|O_EXCL)) == (O_CREAT|O_EXCL)));
-            if (tr(AT_FDCWD, path, hb, fol, &h)<0) return geterr();
-            return real(fa, fd, h, oflag, mode);
+        char cur[PM], joined[PM], hb[PM];
+        const char*h, *p = path;
+        if (path[0] != '/' && sfa_get(fa, cur, sizeof cur)) {
+            if (sfa_join(joined, sizeof joined, cur, path)<0) return ENAMETOOLONG;
+            p = joined;
         }
+        int fol = !((oflag&O_NOFOLLOW) || ((oflag&(O_CREAT|O_EXCL)) == (O_CREAT|O_EXCL)));
+        if (tr(AT_FDCWD, p, hb, fol, &h)<0) return geterr();
+        return real(fa, fd, h, oflag, mode);
     }
     return real(fa, fd, path, oflag, mode);
 }
@@ -1324,8 +1462,17 @@ EXP int posix_spawnp(int*pid, const char*file, const void*fa, const void*at, cha
             const char*h;
             if (tr(AT_FDCWD, c, b, 1, &h) == 0) {
                 long r = SC3(N_faccessat, AT_FDCWD, h, 1);
-                if (r == 0) return do_spawn(pid, c, fa, at, a, e);
-                if (r == -EACCES) eacces = 1;
+                if (r == 0) {
+                    /* a directory on PATH is not executable: keep searching, report EACCES if nothing else */
+                    char st[256];
+                    if (SC4(N_newfstatat, AT_FDCWD, h, st, 0) == 0 && ((*(const u32*)(st+MODE_OFF)) & 0170000) == 0040000) {
+                        eacces = 1;
+                    } else {
+                        return do_spawn(pid, c, fa, at, a, e);
+                    }
+                } else if (r == -EACCES) {
+                    eacces = 1;
+                }
             }
         }
         if (!*q) break;

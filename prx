@@ -291,8 +291,24 @@ fi
 fi
 done
 # Signal this session's own processes first: the /proc/PID/exe checks below
-# fork once per process and can take seconds on a busy host.
-[ -n "$target_pids" ] && { kill -TERM $target_pids 2>/dev/null || true; }
+# fork once per process and can take seconds on a busy host. Tracers (proot)
+# are held back: a dead tracer detaches its tracees before the scan below can
+# find them, and a tracee that dropped PRX_SESSION (env -i) would then leak.
+if [ -n "$target_pids" ]; then
+local -a early_sess=() early_tracer=()
+local PROC_PPID="" PROC_TPID="" t early_pids=""
+for pid in $target_pids; do early_sess[pid]=1; done
+for p in /proc/[0-9]*; do
+pid="${p#/proc/}"
+[ -r "$p/status" ] || continue
+PROC_PPID=""; PROC_TPID=""
+prx_proc_rel "$pid"
+t="${PROC_TPID:-0}"
+if [ "$t" != 0 ] && [ -n "${early_sess[t]:-}" ]; then early_tracer[t]=1; fi
+done
+for pid in $target_pids; do [ -n "${early_tracer[pid]:-}" ] || early_pids="$early_pids $pid"; done
+[ -n "$early_pids" ] && { kill -TERM $early_pids 2>/dev/null || true; }
+fi
 if [ "$other_sess" = 0 ] && [ -n "$exe_sess$exe_fall" ]; then
 # One find for all exe links instead of a readlink fork per process
 # (/proc/PID/exe targets are already canonical).
@@ -361,7 +377,7 @@ fi
 if [ ${#other_pids[@]} -gt 0 ]; then
 kill -TERM "${other_pids[@]}" 2>/dev/null || true
 fi
-local i alive
+local i alive st
 for i in 1 2 3; do
 alive=0
 for pid in ${tracee_pids[@]+"${tracee_pids[@]}"} ${other_pids[@]+"${other_pids[@]}"}; do
@@ -400,6 +416,17 @@ for pid in ${tracer_pids[@]+"${tracer_pids[@]}"}; do
 if [ -d "/proc/$pid" ]; then
 kill -KILL "$pid" 2>/dev/null || true
 fi
+done
+# Tracers are signalled last now, so give the KILL a moment to land.
+for i in 1 2 3 4 5; do
+alive=0
+for pid in ${tracer_pids[@]+"${tracer_pids[@]}"}; do
+st=""; { read -r st < "/proc/$pid/stat"; } 2>/dev/null || continue
+st="${st##*) }"
+case "${st%% *}" in Z|X) ;; *) alive=1; break ;; esac
+done
+[ "$alive" = 0 ] && break
+sleep 0.02
 done
 return 0
 }
@@ -641,12 +668,6 @@ rwfile "$dest" /etc/resolv.conf "$resolv_str"
 [ -s "$(rpath "$dest" /etc/hosts)" ] || rwfile "$dest" /etc/hosts '127.0.0.1 localhost\n::1 localhost\n'
 rwfile "$dest" /etc/apt/apt.conf.d/99prx 'APT::Sandbox::User "root";\nDir::Log::Terminal "";\n'
 rwfile "$dest" /usr/sbin/policy-rc.d '#!/bin/sh\nexit 101\n'; chmod +x "$(rpath "$dest" /usr/sbin/policy-rc.d)"
-for g in /sbin/ldconfig /usr/sbin/ldconfig /usr/bin/ldconfig /bin/ldconfig; do
-l="$(rpath "$dest" "$g" nofollow)"
-if [ -f "$l" ] && [ ! -L "$l" ] && [ ! -e "$l.REAL" ]; then
-mv "$l" "$l.REAL"; printf '#!/bin/sh\nexit 0\n' > "$l"; chmod +x "$l"
-fi
-done
 [ "$trc" -ne 0 ] || rm -f "$terr"
 info "Installation complete. Enter container using: prx login $name"
 }
@@ -749,7 +770,7 @@ cmd_login() {
 [ $# -ge 1 ] || { usage; exit 1; }
 local name="$1"; shift
 local R binds="" nbinds=0 wd=/root wdset=0 fake=1 bh bg trace=0 seccomp="${PRX_SECCOMP:-1}"
-local proot_bin="${PRX_PROOT-__AUTO__}" proot_tmp="" proot_flags=""
+local proot_bin="${PRX_PROOT-__AUTO__}" proot_tmp="" proot_flags="" proot_noderef=0
 local -a extra_envs=()
 chk "$name"
 R="$(rootdir "$name")"
@@ -944,6 +965,8 @@ proot_help="$("$proot_bin" --help 2>&1 || true)"
 case "$proot_help" in *--link2symlink*) proot_flags="${proot_flags:+$proot_flags }--link2symlink" ;; esac
 case "$proot_help" in *--kill-on-exit*) proot_flags="${proot_flags:+$proot_flags }--kill-on-exit" ;; esac
 case "$proot_help" in *--sysvipc*)      proot_flags="${proot_flags:+$proot_flags }--sysvipc" ;; esac
+# Termux proot accepts a trailing '!' on a -b guest path (no dereference); upstream proot takes it literally
+case "$proot_help" in *guest_location!*|*'! character'*) proot_noderef=1 ;; esac
 fi
 proot_tmp="${PROOT_TMP_DIR:-${TMPDIR:-${PREFIX:+$PREFIX/tmp}}}"
 [ -n "$proot_tmp" ] || proot_tmp="/tmp"
@@ -1094,8 +1117,23 @@ fi
 local -a tz_envs=(TZDIR="$R/usr/share/zoneinfo") tzf
 if tzf="$(rpath "$R" /etc/localtime 2>/dev/null)" && [ -f "$tzf" ]; then tz_envs+=(TZ=":$tzf"); else tz_envs+=(TZ=UTC); fi
 local -a proot_envs=()
+# native (non-QEMU) sessions always give the shim a host-writable temp dir, with or without proot
+if [ -z "$QEMU" ]; then proot_envs+=(PRX_PROOT_TMP="$proot_tmp"); fi
 if [ -n "$proot_bin" ]; then
-local proot_force=""
+local proot_force="" pforce_given=0 pforce_val="" fenv
+local -a kept_envs=()
+# -e PRX_PROOT_FORCE=LIST is merged below into one value instead of being passed as is (last -e wins)
+for fenv in ${extra_envs[@]+"${extra_envs[@]}"}; do
+case "$fenv" in
+PRX_PROOT_FORCE=*) pforce_given=1; pforce_val="${fenv#PRX_PROOT_FORCE=}" ;;
+*) kept_envs+=("$fenv") ;;
+esac
+done
+extra_envs=(${kept_envs[@]+"${kept_envs[@]}"})
+if [ "$pforce_given" = 1 ] && [ -z "$pforce_val" ]; then
+# -e PRX_PROOT_FORCE= : explicit clear for this session (no preset, no proot-force.conf, no inherited value)
+proot_envs+=(PRX_PROOT_FORCE=)
+else
 if [ "${PRX_PROOT_PRESET:-1}" != 0 ]; then
 proot_force="$(prx_colon_add "$proot_force" "bun:uv:uvx:ruff:yazi:hx:helix:mise:zellij:zig:zls")"
 fi
@@ -1114,9 +1152,14 @@ fi
 if [ -n "${PRX_PROOT_FORCE:-}" ]; then
 proot_force="$(prx_colon_add "$proot_force" "$PRX_PROOT_FORCE")"
 fi
-proot_envs+=(PRX_PROOT="$proot_bin" PRX_PROOT_TMP="$proot_tmp")
-[ -n "$proot_flags" ] && proot_envs+=(PRX_PROOT_FLAGS="$proot_flags")
+if [ "$pforce_given" = 1 ]; then
+proot_force="$(prx_colon_add "$proot_force" "$pforce_val")"
+fi
 [ -n "$proot_force" ] && proot_envs+=(PRX_PROOT_FORCE="$proot_force")
+fi
+proot_envs+=(PRX_PROOT="$proot_bin")
+[ "$proot_noderef" = 1 ] && proot_envs+=(PRX_PROOT_NODEREF=1)
+[ -n "$proot_flags" ] && proot_envs+=(PRX_PROOT_FLAGS="$proot_flags")
 [ -n "${PRX_PROOT_SKIP:-}" ] && proot_envs+=(PRX_PROOT_SKIP="$PRX_PROOT_SKIP")
 fi
 local rfd="" wfd="" watcher=""

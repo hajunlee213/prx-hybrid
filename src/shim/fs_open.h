@@ -98,6 +98,17 @@ EXP int openat2(int d, const char*p, const void*how, size_t sz) {
     static int(*f)(int, const char*, const void*, size_t);
     int fl = (how && sz >= 8) ? (int)(*(const u64*) how) : 0;
     int fol = !((fl&O_NOFOLLOW) || ((fl&(O_CREAT|O_EXCL)) == (O_CREAT|O_EXCL)));
+    /* struct open_how: flags, mode, resolve (offset 16, needs sz >= 24). BENEATH and
+       IN_ROOT are enforced by the kernel relative to dirfd, so a relative path must not
+       be made absolute by tr(): the kernel would answer EXDEV. */
+    if (how && sz >= 24 && p && p[0] != '/') {
+        u64 resolve = *(const u64*)((const char*) how + 16);
+        if (resolve&(RESOLVE_BENEATH|RESOLVE_IN_ROOT)) {
+            if (!f) f = nextsym("openat2");
+            if (f) return f(d, p, how, sz);
+            return (int) ret(SC4(N_openat2, d, p, how, sz));
+        }
+    }
     TR1(d, p, fol) if (!f) f = nextsym("openat2");
     if (f) return f(d, h1, how, sz);
     return (int) ret(SC4(N_openat2, d, h1, how, sz));

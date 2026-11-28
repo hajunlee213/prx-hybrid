@@ -142,6 +142,12 @@ binaries, or \fB0\fR to disable fallback (default: auto-detected from PATH).
 .TP
 .B PRX_PROOT_FORCE
 Colon-separated list of guest paths or basenames forced to run via \fBproot\fR.
+Given as \fB\-e PRX_PROOT_FORCE=\fILIST\fR on \fBprx login\fR, with proot fallback
+active, the list is merged with the built-in preset, \fIproot-force.conf\fR and
+any \fBPRX_PROOT_FORCE\fR in the host environment; duplicates are removed and the
+result is passed to the guest once. An empty value (\fB\-e PRX_PROOT_FORCE=\fR)
+clears the forced list for that session, including the preset and
+\fIproot-force.conf\fR. Without proot fallback the value is passed unchanged.
 .TP
 .B PRX_PROOT_PRESET
 Set to 0 to disable merging the built-in inline-syscall preset and
@@ -149,6 +155,18 @@ Set to 0 to disable merging the built-in inline-syscall preset and
 .TP
 .B PRX_PROOT_SKIP
 Colon-separated list of guest paths or basenames excluded from \fBproot\fR fallback.
+.TP
+.B PRX_PROOT_NODEREF
+Set by \fBprx\fR, not by the user: 1 when the \fBproot\fR binary accepts a
+trailing \fB!\fR on a \fB\-b\fR guest path (Termux proot, detected from its
+\fB\-\-help\fR text). The shim then appends \fB!\fR to bind arguments; with any
+other proot the suffix is left off. Not set when there is no proot.
+.TP
+.B PRX_PROOT_TMP
+Set by \fBprx\fR, not by the user: the host-writable directory handed to proot
+as its temporary directory, taken from \fBPROOT_TMP_DIR\fR, then \fBTMPDIR\fR,
+then \fI$PREFIX/tmp\fR, then \fI/tmp\fR. It is passed for every native session,
+including those run with \fB\-\-no\-proot\-fallback\fR; QEMU sessions do not get it.
 .TP
 .B PRX_OPEN_AUTO
 Set to 0 to disable automatically binding the host \fBprx-open\fR socket
@@ -172,6 +190,14 @@ A rootfs of the other architecture runs through qemu-user (or pemu); an i386
 rootfs only through qemu-i386, there is no native i386 mode.
 The loader patch depends on glibc's machine code and may not apply to every
 version.
+.PP
+With \fB\-\-no\-root\-id\fR the guest runs as the host user, but a program that
+runs through the proot fallback (for example a static or Go binary, or a shell
+started by one) does not carry the emulated root uid. A \fBsudo\fR run from such
+a process can therefore disagree with \fI/etc/sudoers\fR or the setuid check and
+fail. Either log in with the default fake root (\fBprx login\fR NAME, without
+\fB\-\-no\-root\-id\fR), or run \fBsudo\fR from a dynamically linked shell outside
+the proot-run process.
 .SH FILES
 .TP
 .I $PRX_HOME/rootfs/NAME

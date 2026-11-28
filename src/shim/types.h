@@ -34,6 +34,9 @@ typedef long long s64;
 #define AT_SYMLINK_FOLLOW 0x400
 #define AT_REMOVEDIR 0x200
 #define AT_EMPTY_PATH 0x1000
+#define RENAME_NOREPLACE (1 << 0)
+#define RESOLVE_BENEATH 0x08
+#define RESOLVE_IN_ROOT 0x10
 #define EPERM 1
 #define EBADF 9
 #define ENOENT 2

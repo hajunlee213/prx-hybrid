@@ -9,6 +9,18 @@
 static long (*g_real_syscall)(long, long, long, long, long, long, long);
 static int do_execve(const char*path, char*const argv[], char*const envp[]);
 EXP int execveat(int dirfd, const char*pathname, char*const argv[], char*const envp[], int flags);
+#if defined(__x86_64__) || defined(__i386__)
+/* chown/lchown take a uid_t where (uid_t)-1 means "keep". The i386 legacy entries
+   take 16-bit ids, where 0xFFFF is that same "keep" value. */
+static u32 legacy_id(long v) {
+#if defined(__i386__)
+    if ((unsigned short) v == 0xFFFFU) return (u32) -1;
+    return (u32)(unsigned short) v;
+#else
+    return (u32) v;
+#endif
+}
+#endif
 EXP long syscall(long n, ...) {
     __builtin_va_list ap;
     __builtin_va_start(ap, n);
@@ -65,6 +77,89 @@ EXP long syscall(long n, ...) {
         return do_execve((const char*) a, (char*const*) b, (char*const*) c);
     case N_execveat:
         return execveat((int) a, (const char*) b, (char*const*) c, (char*const*) d, (int) e);
+    case N_getcwd:
+        /* raw getcwd returns the length including the NUL, or -1 with errno set */
+        if (!b) return fail(ERANGE);
+        if (!a) return fail(EFAULT);
+        if (!getcwd((char*) a, (size_t) b)) return -1;
+        return (long) strlen((const char*) a) + 1;
+    case N_mknodat:
+        return mknodat((int) a, (const char*) b, (int) c, (unsigned long) d);
+    case N_truncate:
+        return truncate((const char*) a, (long) b);
+#if defined(__i386__)
+    case N_truncate64:
+        return truncate64((const char*) a, (s64)(((u64)(u32) c << 32) | (u32) b));
+#endif
+    case N_setxattr:
+        return setxattr((const char*) a, (const char*) b, (const void*) c, (size_t) d, (int) e);
+    case N_lsetxattr:
+        return lsetxattr((const char*) a, (const char*) b, (const void*) c, (size_t) d, (int) e);
+    case N_getxattr:
+        return getxattr((const char*) a, (const char*) b, (void*) c, (size_t) d);
+    case N_lgetxattr:
+        return lgetxattr((const char*) a, (const char*) b, (void*) c, (size_t) d);
+    case N_listxattr:
+        return listxattr((const char*) a, (char*) b, (size_t) c);
+    case N_llistxattr:
+        return llistxattr((const char*) a, (char*) b, (size_t) c);
+    case N_removexattr:
+        return removexattr((const char*) a, (const char*) b);
+    case N_lremovexattr:
+        return lremovexattr((const char*) a, (const char*) b);
+    case N_fchmodat2:
+        return fchmodat((int) a, (const char*) b, (int) c, (int) d);
+    case N_inotify_add_watch:
+        return inotify_add_watch((int) a, (const char*) b, (u32) c);
+#if defined(__x86_64__) || defined(__i386__)
+    /* legacy calls without a dirfd: they act on AT_FDCWD */
+    case N_open:
+        return do_open(AT_FDCWD, (const char*) a, (int) b, (int) c);
+    case N_creat:
+        return creat((const char*) a, (int) b);
+    case N_access:
+        return do_access(AT_FDCWD, (const char*) a, (int) b, 0);
+    case N_readlink:
+        return do_readlink(AT_FDCWD, (const char*) a, (char*) b, (size_t) c);
+    case N_unlink:
+        return unlink((const char*) a);
+    case N_rmdir:
+        return rmdir((const char*) a);
+    case N_mkdir:
+        return mkdir((const char*) a, (int) b);
+    case N_rename:
+        return rename((const char*) a, (const char*) b);
+    case N_link:
+        return link((const char*) a, (const char*) b);
+    case N_symlink:
+        return symlink((const char*) a, (const char*) b);
+    case N_chmod:
+        return chmod((const char*) a, (int) b);
+    case N_chown:
+        return chown((const char*) a, legacy_id(b), legacy_id(c));
+    case N_lchown:
+        return lchown((const char*) a, legacy_id(b), legacy_id(c));
+    case N_mknod:
+        return mknod((const char*) a, (int) b, (unsigned long) c);
+#if defined(__i386__)
+    /* The i386 raw stat/lstat fill the kernel's old 16-bit layout, which is not the
+       32-bit struct the stat() wrappers return. Translate the path and let the kernel
+       fill the raw layout (fake-root uid remapping is not applied here). */
+    case N_stat: {
+        TR1(AT_FDCWD, (const char*) a, 1)
+        return ret(SC3(N_stat, h1, b, 0));
+    }
+    case N_lstat: {
+        TR1(AT_FDCWD, (const char*) a, 0)
+        return ret(SC3(N_lstat, h1, b, 0));
+    }
+#else
+    case N_stat:
+        return stat((const char*) a, (void*) b);
+    case N_lstat:
+        return lstat((const char*) a, (void*) b);
+#endif
+#endif
     }
     if (!g_real_syscall) g_real_syscall = nextsym("syscall");
     if (g_real_syscall) return g_real_syscall(n, a, b, c, d, e, f);
