@@ -1,4 +1,4 @@
-.TH PRX 1 "" "prx 1.0.1" "User Commands"
+.TH PRX 1 "2026-11-29" "prx 1.0.1" "User Commands"
 .SH NAME
 prx \- user-space container and path-translation engine
 .SH SYNOPSIS
@@ -43,7 +43,8 @@ at most 50 binds can be given. Invalid binds are rejected with an error.
 .TP
 \fB\-w\fR, \fB\-\-workdir\fR \fIDIR\fR
 Initial working directory inside the guest, as an absolute guest path
-(default /root; with \fB\-\-no\-root\-id\fR as a non-root user, the user's home).
+(default /root; with \fB\-\-no\-root\-id\fR as a non-root user, the user's
+home).
 .TP
 \fB\-e\fR, \fB\-\-env\fR \fIKEY=VAL\fR
 Pass an environment variable. May be given more than once.
@@ -92,13 +93,15 @@ Directory containing \fIprx.c\fR, \fIldpatch.c\fR and the \fIshim/\fR modules.
 0 skips the host-seccomp workarounds, like \fB\-\-no\-seccomp\fR (default 1).
 .TP
 .B PRX_SHIM_CFLAGS
-Extra compiler flags for the shim, for example \fB\-DPRX_NO_SECCOMP\fR. Run \fBprx build\fR afterwards.
+Extra compiler flags for the shim, for example \fB\-DPRX_NO_SECCOMP\fR. Run
+\fBprx build\fR afterwards.
 .TP
 .B CC
 C compiler used by \fBprx build\fR.
 .TP
 .B PRX_QEMU
-Path (or command name) of a specific qemu-user binary for cross-architecture rootfs.
+Path (or command name) of a specific qemu-user binary for cross-architecture
+rootfs.
 .B pemu
 selects the built-in experimental emulator installed in \fI$PRX_HOME/lib\fR (see
 .BR EMULATOR ).
@@ -122,7 +125,8 @@ Passed through to the emulator when one is used.
 Passed to the guest; defaults to \fBglibc.pthread.rseq=0\fR when unset.
 .TP
 .B PEMU_JIT
-Set to 0 to disable the JIT of the built-in emulator (same as \fBpemu \-nojit\fR).
+Set to 0 to disable the JIT of the built-in emulator (same as \fBpemu
+\-nojit\fR).
 .TP
 .B PEMU_JIT_STATS
 Set to 1 to print JIT block counts and interpreter fallbacks at exit
@@ -142,9 +146,11 @@ binaries, or \fB0\fR to disable fallback (default: auto-detected from PATH).
 .TP
 .B PRX_PROOT_FORCE
 Colon-separated list of guest paths or basenames forced to run via \fBproot\fR.
-Given as \fB\-e PRX_PROOT_FORCE=\fILIST\fR on \fBprx login\fR, with proot fallback
+Given as \fB\-e PRX_PROOT_FORCE=\fILIST\fR on \fBprx login\fR, with proot
+fallback
 active, the list is merged with the built-in preset, \fIproot-force.conf\fR and
-any \fBPRX_PROOT_FORCE\fR in the host environment; duplicates are removed and the
+any \fBPRX_PROOT_FORCE\fR in the host environment; duplicates are removed and
+the
 result is passed to the guest once. An empty value (\fB\-e PRX_PROOT_FORCE=\fR)
 clears the forced list for that session, including the preset and
 \fIproot-force.conf\fR. Without proot fallback the value is passed unchanged.
@@ -154,7 +160,8 @@ Set to 0 to disable merging the built-in inline-syscall preset and
 \fIproot-force.conf\fR into \fBPRX_PROOT_FORCE\fR (default 1).
 .TP
 .B PRX_PROOT_SKIP
-Colon-separated list of guest paths or basenames excluded from \fBproot\fR fallback.
+Colon-separated list of guest paths or basenames excluded from \fBproot\fR
+fallback.
 .TP
 .B PRX_PROOT_NODEREF
 Set by \fBprx\fR, not by the user: 1 when the \fBproot\fR binary accepts a
@@ -166,11 +173,13 @@ other proot the suffix is left off. Not set when there is no proot.
 Set by \fBprx\fR, not by the user: the host-writable directory handed to proot
 as its temporary directory, taken from \fBPROOT_TMP_DIR\fR, then \fBTMPDIR\fR,
 then \fI$PREFIX/tmp\fR, then \fI/tmp\fR. It is passed for every native session,
-including those run with \fB\-\-no\-proot\-fallback\fR; QEMU sessions do not get it.
+including those run with \fB\-\-no\-proot\-fallback\fR; QEMU sessions do not
+get it.
 .TP
 .B PRX_OPEN_AUTO
 Set to 0 to disable automatically binding the host \fBprx-open\fR socket
-directory into \fI/tmp/prx-open\fR and \fI/tmp/xdg/prx-open\fR on \fBprx login\fR
+directory into \fI/tmp/prx-open\fR and \fI/tmp/xdg/prx-open\fR on \fBprx
+login\fR
 (default 1).
 .SH EMULATOR
 .B pemu
@@ -196,7 +205,8 @@ runs through the proot fallback (for example a static or Go binary, or a shell
 started by one) does not carry the emulated root uid. A \fBsudo\fR run from such
 a process can therefore disagree with \fI/etc/sudoers\fR or the setuid check and
 fail. Either log in with the default fake root (\fBprx login\fR NAME, without
-\fB\-\-no\-root\-id\fR), or run \fBsudo\fR from a dynamically linked shell outside
+\fB\-\-no\-root\-id\fR), or run \fBsudo\fR from a dynamically linked shell
+outside
 the proot-run process.
 .SH FILES
 .TP
