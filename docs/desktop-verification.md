@@ -179,4 +179,39 @@ sleep 2; for p in $(pgrep -x proot); do tr '\0' ' ' < /proc/$p/cmdline; echo; do
 
 ## 결과
 
-(미작성)
+환경: Ubuntu, 커널 `7.0.0-44-generic`, 호스트 glibc 2.43, proot `5.4.0-3`(Ubuntu 패키지, 업스트림).
+rootfs: Debian trixie LXC `20261118_05:24`, sha256 `93f62a2e324d1a7e8514a12738f48d1461fdf6bf07ff244846648ada5b1a783a`, 게스트 glibc 2.41.
+
+문서와 실제의 차이:
+- `make` 단독은 사용법만 출력한다. shim은 `prx build`가 빌드한다.
+- `bash tests/smoke.sh`는 79개 `ok`, 0개 `not ok`. 기준값 73은 낡았다.
+- rootfs 경로는 `~/.local/share/prx/rootfs/debian`.
+- Ubuntu coreutils는 Rust 멀티콜(`/usr/lib/cargo/bin/coreutils/cat`)이라 호스트에서 proot로 `cat`을 돌리면
+  `Security violation: Requested utility 'cat' does not match executable name`이 난다. rootfs 안(GNU coreutils)에서는 무관.
+
+### 2-1 openat2: 통과
+
+```
+hostname       resolve=0x8 -> OK (want OK)
+../etc/hostname resolve=0x8 -> Invalid cross-device link (want EXDEV)
+hostname       resolve=0x10 -> OK (want OK)
+/hostname      resolve=0x10 -> No such file or directory (want ENOENT)
+/etc/hostname  resolve=0 -> OK (want OK)
+```
+
+### 2-2 sem_open 폴백: 통과
+
+- 일반 실행, `nolink` 래퍼 실행 모두 `bad=0`, 종료 코드 0, SIGBUS 없음. 래퍼가 `prx login` 자체를 깨지 않았다.
+- strace: `linkat(...) = -1 EPERM` 다음 `renameat2(..., RENAME_NOREPLACE) = 0`. 전체 집계는
+  linkat EPERM 600회, renameat2 성공 300회, renameat2 `EEXIST` 300회(중복 생성 확인), `link(2)` 0회.
+
+### 2-3 업스트림 proot / `PRX_PROOT_NODEREF`: 통과(조건부), 별도 문제 1건
+
+- 문서 전제와 다르게 업스트림 proot 5.4.0의 `--help`에도 `! character: -b *host_path*:*guest_location!*.`가 있다.
+  그래서 실제 proot로는 `PRX_PROOT_NODEREF=1`이 설정되고 argv에 `-b /tmp/prxb:/mnt/prxb!`가 들어간다(정상 동작).
+- 미설정 경로는 `--help`에서 해당 줄만 지우는 래퍼를 `PRX_PROOT`로 지정해 확인했다:
+  `hello` 출력, argv `-b /tmp/prxb:/mnt/prxb`(`!` 없음), 게스트 env에 `PRX_PROOT_NODEREF` 없음.
+- 별도 문제: 이 호스트에서는 proot의 seccomp 가속이 켜져 있으면 proot 폴백이 전부 조용히 `rc=255`로 끝난다
+  (`PRX_PROOT_FORCE=true -- true`도 실패). prx 없이 `proot -r <rootfs> /usr/bin/cat /etc/hostname`도 `rc=255`이고,
+  `-r` 없이 바인드하면 경로 번역이 빠진다. `PROOT_NO_SECCOMP=1`이면 모두 정상이다.
+  prx 버그가 아니라 proot 5.4.0과 커널 7.0(또는 glibc 2.43) 조합 문제로 보인다. 위 2-3 확인은 모두 `-e PROOT_NO_SECCOMP=1`로 했다.
