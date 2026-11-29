@@ -215,3 +215,20 @@ hostname       resolve=0x10 -> OK (want OK)
   (`PRX_PROOT_FORCE=true -- true`도 실패). prx 없이 `proot -r <rootfs> /usr/bin/cat /etc/hostname`도 `rc=255`이고,
   `-r` 없이 바인드하면 경로 번역이 빠진다. `PROOT_NO_SECCOMP=1`이면 모두 정상이다.
   prx 버그가 아니라 proot 5.4.0과 커널 7.0(또는 glibc 2.43) 조합 문제로 보인다. 위 2-3 확인은 모두 `-e PROOT_NO_SECCOMP=1`로 했다.
+
+### 추가: seccomp 옵션별 proot 폴백 (태블릿 세션 요청)
+
+명령: `prx login debian -b /tmp/prxb:/mnt/prxb -e PRX_PROOT_FORCE=cat [옵션] -- cat /mnt/prxb/f`
+
+| 옵션 | 결과 |
+|---|---|
+| 호스트 env `PRX_SECCOMP=1` (기본값과 같음) | `rc=255`, 출력 없음 |
+| `--no-seccomp` | `rc=255` |
+| 호스트 env `PRX_SECCOMP=0` | `rc=255` |
+| 게스트 env `-e PRX_SECCOMP=1` | `rc=255` |
+| 호스트 env `PROOT_NO_SECCOMP=1` | `rc=255` (prx가 게스트로 넘기지 않음) |
+| `-e PROOT_NO_SECCOMP=1` (`PRX_SECCOMP=1`과 함께) | `hello`, `rc=0` |
+
+- `PRX_SECCOMP`는 0이든 1이든 이 실패와 무관하다. prx 자체의 seccomp 우회는 원인이 아니다.
+- 원인은 proot의 seccomp 가속이고, 끄는 방법은 `-e PROOT_NO_SECCOMP=1`뿐이다. 호스트 env로는 proot까지 전달되지 않는다.
+- prx는 Termux용이라 이 랩탑 문제는 고치지 않는다. 기록만 남긴다.
