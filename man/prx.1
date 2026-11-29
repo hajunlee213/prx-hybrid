@@ -208,6 +208,11 @@ fail. Either log in with the default fake root (\fBprx login\fR NAME, without
 \fB\-\-no\-root\-id\fR), or run \fBsudo\fR from a dynamically linked shell
 outside
 the proot-run process.
+.PP
+With proot 5.4.0 on some newer kernels (seen on Linux 7.0), proot's seccomp
+acceleration makes the proot fallback exit with status 255 and no message.
+Pass \fB\-e PROOT_NO_SECCOMP=1\fR to \fBprx login\fR; the variable is not
+forwarded to proot from the host environment.
 .SH FILES
 .TP
 .I $PRX_HOME/rootfs/NAME

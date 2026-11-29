@@ -124,6 +124,7 @@ A small user-mode emulator that can stand in for `qemu-user` when running a root
 - glibc rootfs only (no musl). A rootfs of the other architecture needs `qemu-user` (or pemu); i386 needs `qemu-i386`.
 - Guest PAM is `pam_permit` and `sudo` is `NOPASSWD`. Do not run untrusted code in it.
 - Loader patching depends on glibc machine code and may fail on some versions.
+- With proot 5.4.0 on some newer kernels (seen on Linux 7.0), proot's seccomp acceleration makes the proot fallback exit with status 255 and no message. Pass `-e PROOT_NO_SECCOMP=1` to `prx login`; setting it in the host environment is not forwarded to proot.
 
 ## Changelog
 

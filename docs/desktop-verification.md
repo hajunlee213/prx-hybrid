@@ -3,6 +3,9 @@
 hardening v2(`559ad22`)의 수정 중 Android(Termux) 기기에서는 검증할 수 없었던 3가지를 데스크톱 Linux에서 확인한다.
 이 문서만으로 작업할 수 있게 썼다. 폰 쪽 상세 기록(`~/docs/prx-hardening-v2-plan.md` 등)은 저장소 밖에 있어 랩탑에는 없다.
 
+**상태: 완료 (2026-11-29).** 세 항목 모두 통과했다. 업스트림 proot 5.4.0도 `!` 바인드 문법을 지원해 `PRX_PROOT_NODEREF=1`이 정상이고,
+커널 7.0 호스트의 proot seccomp 가속 실패(`rc=255`)는 prx 밖의 문제라 고치지 않고 `-e PROOT_NO_SECCOMP=1` 우회만 기록한다. 아래 "결과" 절 참고.
+
 ## 0. 작업 방식
 
 - 사용자는 20달러 요금제다. 리드 세션은 계획·검토·커밋만 하고, 빌드·시험처럼 출력이 큰 일은
@@ -17,7 +20,7 @@ hardening v2(`559ad22`)의 수정 중 Android(Termux) 기기에서는 검증할 
 git clone https://github.com/hajunlee213/prx-fork.git && cd prx-fork
 sudo apt install -y build-essential proot xz-utils   # 배포판에 맞게. proot는 3번 항목용 (업스트림 proot)
 uname -r; ldd --version | head -1; proot --version 2>&1 | head -2   # 결과 기록
-make && bash tests/smoke.sh                           # 73개 통과가 기준 (폰 기준값)
+prx build && bash tests/smoke.sh                      # 폰(Termux) 73개, Ubuntu 랩탑 79개 통과 (`make` 단독은 사용법만 출력)
 make install PREFIX="$HOME/.local"                    # 사용자 경로에만 설치
 export PATH="$HOME/.local/bin:$PATH"
 prx build
@@ -174,7 +177,7 @@ sleep 2; for p in $(pgrep -x proot); do tr '\0' ' ' < /proc/$p/cmdline; echo; do
 ## 3. 끝나면
 
 - 결과(커널·glibc·proot 버전, 항목별 통과/실패와 출력 몇 줄)를 이 문서 끝 "결과" 절에 적고 커밋·푸시한다.
-- 실패한 항목은 원인을 조사해 수정 커밋을 따로 만든다. 고친 뒤 `bash tests/smoke.sh`가 그대로 73개 통과해야 한다.
+- 실패한 항목은 원인을 조사해 수정 커밋을 따로 만든다. 고친 뒤 `bash tests/smoke.sh`에 `not ok`가 없어야 한다.
 - 폰 세션은 `git pull` 후 이 결과를 `~/docs/prx-handoff-2026-11-29.md`에 반영한다.
 
 ## 결과
@@ -184,7 +187,7 @@ rootfs: Debian trixie LXC `20261118_05:24`, sha256 `93f62a2e324d1a7e8514a12738f4
 
 문서와 실제의 차이:
 - `make` 단독은 사용법만 출력한다. shim은 `prx build`가 빌드한다.
-- `bash tests/smoke.sh`는 79개 `ok`, 0개 `not ok`. 기준값 73은 낡았다.
+- `bash tests/smoke.sh`는 79개 `ok`, 0개 `not ok`. 폰(Termux)은 73개라 환경마다 시험 수가 다르다. 판정은 `not ok` 0개로 한다.
 - rootfs 경로는 `~/.local/share/prx/rootfs/debian`.
 - Ubuntu coreutils는 Rust 멀티콜(`/usr/lib/cargo/bin/coreutils/cat`)이라 호스트에서 proot로 `cat`을 돌리면
   `Security violation: Requested utility 'cat' does not match executable name`이 난다. rootfs 안(GNU coreutils)에서는 무관.
