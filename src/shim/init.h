@@ -43,6 +43,7 @@ static void prx_do_init(char**envp) {
     g_proot_skip[0] = 0;
     g_proot_flags[0] = 0;
     g_proot_noderef = 0;
+    g_proot_escape = 0;
     for (char**e = envp; e && *e; e++) {
         const char*s = *e;
         if (envmatch(s, "PRX_ROOTFS")) copyval(g_root, PM, s+11);
@@ -70,6 +71,7 @@ static void prx_do_init(char**envp) {
         else if (envmatch(s, "PRX_PROOT_SKIP")) copyval(g_proot_skip, sizeof g_proot_skip, s+15);
         else if (envmatch(s, "PRX_PROOT_FLAGS")) copyval(g_proot_flags, sizeof g_proot_flags, s+16);
         else if (envmatch(s, "PRX_PROOT_NODEREF")) g_proot_noderef = (s[18] == '1');
+        else if (envmatch(s, "PRX_PROOT_ESCAPE")) g_proot_escape = (s[17] == '1');
     }
     g_rl = strlen(g_root);
     while (g_rl>1 && g_root[g_rl-1] == '/') g_root[--g_rl] = 0;
@@ -103,10 +105,61 @@ static void prx_do_init(char**envp) {
     g_user = (!g_fake && g_vuser[0] && g_rl) ? 1 : 0;
     if (g_user) cred_init();
 }
+/* proot --prx-escape trampoline. The escape exec runs the loader on this ELF as
+   LOADER --library-path LP TRAMP --prx-esc GUEST ARGV0 ARGS... with PRX_ESC_EXEC=1 and the
+   restored environment. Init runs first, then the marker is dropped and GUEST goes through
+   the normal exec path: static -> under proot again, dynamic -> native. */
+static int do_execve(const char*path, char*const argv[], char*const envp[]);
+static int esc_exec_set(char*const*envp) {
+    for (char*const*e = envp; e && *e; e++) {
+        if (envmatch(*e, "PRX_ESC_EXEC") && (*e)[13] == '1' && (*e)[14] == 0) return 1;
+    }
+    return 0;
+}
+/* the shim has no strerror import; these are the errnos an exec can end with */
+static const char*errstr(int e) {
+    switch (e) {
+    case ENOENT: return "No such file or directory";
+    case EACCES: return "Permission denied";
+    case EPERM: return "Operation not permitted";
+    case ENOEXEC: return "Exec format error";
+    case ENOTDIR: return "Not a directory";
+    case ELOOP: return "Too many levels of symbolic links";
+    case ENAMETOOLONG: return "File name too long";
+    case ENOMEM: return "Cannot allocate memory";
+    case EIO: return "Input/output error";
+    default: return "Unknown error";
+    }
+}
+static void prx_escape_exec(char**argv) {
+    char msg[PM+128];
+    size_t n = 0, pl = strlen(argv[2]);
+    for (int i = 0; environ[i]; i++) {
+        if (envmatch(environ[i], "PRX_ESC_EXEC")) {
+            for (int j = i; environ[j]; j++) environ[j] = environ[j+1];
+            i--;
+        }
+    }
+    do_execve(argv[2], argv+3, environ);
+    int e = geterr();
+    const char*m = errstr(e);
+    if (pl > PM) pl = PM;
+    memcpy(msg, "prx: ", 5);
+    n = 5;
+    memcpy(msg+n, argv[2], pl);
+    n += pl;
+    memcpy(msg+n, ": ", 2);
+    n += 2;
+    size_t ml = strlen(m);
+    memcpy(msg+n, m, ml);
+    n += ml;
+    msg[n++] = '\n';
+    sc(N_write, 2, (long) msg, (long) n, 0, 0, 0);
+    sc(N_exit_group, e == ENOENT ? 127 : 126, 0, 0, 0, 0, 0);
+}
 __attribute__((constructor)) static void prx_init(int argc, char**argv, char**envp) {
-    (void) argc;
-    (void) argv;
     prx_do_init(envp);
+    if (argc >= 4 && strcmp(argv[1], "--prx-esc") == 0 && esc_exec_set(envp)) prx_escape_exec(argv);
 }
 /* LD_PRELOAD constructors run after the constructors of the app's own libs
    (jemalloc, ...). Interposed entry points call this so the SIGSYS handler

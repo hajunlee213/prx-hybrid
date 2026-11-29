@@ -62,7 +62,11 @@ Environment:
   PRX_NO_ARGV0=1    Never pass --argv0 to the loader (auto-detected; glibc < 2.33 lacks it)
   PRX_QEMU=PATH     Use a specific qemu-user binary for a cross-arch rootfs
   PRX_QEMU=pemu     Use the built-in experimental emulator
-  PRX_PROOT=PATH|0  proot binary for static/Go ELF fallback (0 = disable; default: auto)
+  PRX_PROOT=PATH|0  proot binary for static/Go ELF fallback (0 = disable; default: auto,
+                    i.e. proot-prx in PATH, else proot)
+  PRX_PROOT_ESCAPE=0|1
+                    1 = a proot with --prx-escape hands dynamic programs started under it
+                    back to the shim (default 1; 0 = the whole tree stays under proot)
   PRX_PROOT_FORCE=L Colon-separated guest paths/names forced to run via proot
   PRX_PROOT_PRESET=0|1
                     1 = merge built-in inline-syscall preset and proot-force.conf (default 1)
@@ -770,7 +774,7 @@ cmd_login() {
 [ $# -ge 1 ] || { usage; exit 1; }
 local name="$1"; shift
 local R binds="" nbinds=0 wd=/root wdset=0 fake=1 bh bg trace=0 seccomp="${PRX_SECCOMP:-1}"
-local proot_bin="${PRX_PROOT-__AUTO__}" proot_tmp="" proot_flags="" proot_noderef=0
+local proot_bin="${PRX_PROOT-__AUTO__}" proot_tmp="" proot_flags="" proot_noderef=0 proot_escape=0
 local -a extra_envs=()
 chk "$name"
 R="$(rootdir "$name")"
@@ -946,12 +950,14 @@ if [ -n "$QEMU" ]; then
 proot_bin=""
 else
 if [ "$proot_bin" = "__AUTO__" ]; then
-if command -v proot >/dev/null 2>&1; then
+if command -v proot-prx >/dev/null 2>&1; then
+proot_bin="$(command -v proot-prx)"
+elif command -v proot >/dev/null 2>&1; then
 proot_bin="$(command -v proot)"
-proot_bin="$(readlink -f "$proot_bin" 2>/dev/null || echo "$proot_bin")"
 else
 proot_bin=""
 fi
+if [ -n "$proot_bin" ]; then proot_bin="$(readlink -f "$proot_bin" 2>/dev/null || echo "$proot_bin")"; fi
 elif [ "$proot_bin" = "0" ] || [ -z "$proot_bin" ]; then
 proot_bin=""
 else
@@ -967,6 +973,8 @@ case "$proot_help" in *--kill-on-exit*) proot_flags="${proot_flags:+$proot_flags
 case "$proot_help" in *--sysvipc*)      proot_flags="${proot_flags:+$proot_flags }--sysvipc" ;; esac
 # Termux proot accepts a trailing '!' on a -b guest path (no dereference); upstream proot takes it literally
 case "$proot_help" in *guest_location!*|*'! character'*) proot_noderef=1 ;; esac
+# --prx-escape: static-target execs may hand dynamic children back to the shim (see PRX_PROOT_ESCAPE)
+case "$proot_help" in *--prx-escape*) proot_escape=1 ;; esac
 fi
 proot_tmp="${PROOT_TMP_DIR:-${TMPDIR:-${PREFIX:+$PREFIX/tmp}}}"
 [ -n "$proot_tmp" ] || proot_tmp="/tmp"
@@ -1158,6 +1166,7 @@ fi
 [ -n "$proot_force" ] && proot_envs+=(PRX_PROOT_FORCE="$proot_force")
 fi
 proot_envs+=(PRX_PROOT="$proot_bin")
+if [ "$proot_escape" = 1 ] && [ "${PRX_PROOT_ESCAPE:-1}" != 0 ]; then proot_envs+=(PRX_PROOT_ESCAPE=1); fi
 [ "$proot_noderef" = 1 ] && proot_envs+=(PRX_PROOT_NODEREF=1)
 [ -n "$proot_flags" ] && proot_envs+=(PRX_PROOT_FLAGS="$proot_flags")
 [ -n "${PRX_PROOT_SKIP:-}" ] && proot_envs+=(PRX_PROOT_SKIP="$PRX_PROOT_SKIP")

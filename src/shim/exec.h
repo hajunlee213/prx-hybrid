@@ -23,8 +23,13 @@ static char*acat(struct ar*a, const char*k, const char*v) {
     }
     return d;
 }
+/* PRX_ESC_*: bookkeeping of the proot escape. PRX_ESC__NAME carries a stripped variable into a proot
+   tree; PRX_ESC_LOADER/LIBPATH/TRAMP/EXEC are the escape's own knobs. Never passed on as they are. */
+static int is_esc(const char*e) {
+    return strncmp(e, "PRX_ESC_", 8) == 0;
+}
 static int is_ours(const char*e) {
-    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_TRACE") || envmatch(e, "PRX_SESSION") || envmatch(e, "PRX_PROOT") || envmatch(e, "PRX_PROOT_TMP") || envmatch(e, "PRX_PROOT_FORCE") || envmatch(e, "PRX_PROOT_SKIP") || envmatch(e, "PRX_PROOT_FLAGS") || envmatch(e, "PRX_PROOT_NODEREF");
+    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_TRACE") || envmatch(e, "PRX_SESSION") || envmatch(e, "PRX_PROOT") || envmatch(e, "PRX_PROOT_TMP") || envmatch(e, "PRX_PROOT_FORCE") || envmatch(e, "PRX_PROOT_SKIP") || envmatch(e, "PRX_PROOT_FLAGS") || envmatch(e, "PRX_PROOT_NODEREF") || envmatch(e, "PRX_PROOT_ESCAPE") || is_esc(e);
 }
 #if defined(__i386__)
 /* ELF32 (the only class an i386 guest can run) */
@@ -205,6 +210,11 @@ static const char*eff_str_val(char*const envp[], const char*key, const char*fall
     const char*v = env_get(envp, key);
     return v ? v : fallback;
 }
+/* escape enabled for this exec: the environment's PRX_PROOT_ESCAPE, else the shim's own setting */
+static int eff_escape(char*const envp[]) {
+    const char*v = env_get(envp, "PRX_PROOT_ESCAPE");
+    return v ? v[0] == '1' : g_proot_escape;
+}
 static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_exe) {
     int n = 0;
     while (envp && envp[n]) n++;
@@ -248,6 +258,7 @@ static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_ex
             const char*ef = eff_str_val(envp, "PRX_PROOT_FORCE", g_proot_force);
             const char*es = eff_str_val(envp, "PRX_PROOT_SKIP", g_proot_skip);
             if (ep[0]) ne[k++] = acat(a, "PRX_PROOT=", ep);
+            if (ep[0] && eff_escape(envp)) ne[k++] = acat(a, "PRX_PROOT_ESCAPE=", "1");
             if (g_proot_tmp[0]) ne[k++] = acat(a, "PRX_PROOT_TMP=", g_proot_tmp);
             if (g_proot_noderef) ne[k++] = acat(a, "PRX_PROOT_NODEREF=", "1");
             if (ef[0]) ne[k++] = acat(a, "PRX_PROOT_FORCE=", ef);
@@ -523,10 +534,62 @@ static char*extract_guest_ldlp(struct ar*a, char*const envp[]) {
     o[k] = 0;
     return k ? o : NULL;
 }
-static char**mkenv_proot(struct ar*a, char*const envp[]) {
+/* PT_INTERP of the ELF at host path h, copied to out (NUL-terminated); 0 when it has none */
+static int elf_interp_of(const char*h, char*out, size_t osz) {
+    u8 hd[64];
+    int found = 0;
+    long fd = SC4(N_openat, AT_FDCWD, h, O_RDONLY|O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    if (pread_(fd, hd, 64, 0) == 64 && hd[0] == 0x7f && hd[1] == 'E' && hd[2] == 'L' && hd[3] == 'F' && hd[4] == ELF_CLASS) {
+        unsigned phes = EH_PHES(hd), phn = EH_PHN(hd);
+        long pn = (long)(phes*phn);
+        u8 ph[64*64];
+        if (phes >= ELF_PHMIN && phes <= 64 && phn && phn <= 64 && pn <= (long) sizeof ph && pread_(fd, ph, pn, EH_PHOFF(hd)) == pn) {
+            for (unsigned i = 0; i<phn; i++) {
+                const u8*p = ph+phes*i;
+                if (*(const u32*) p != 3) continue;
+                u64 sz = PH_FILESZ(p);
+                if (sz>1 && sz<osz && pread_(fd, out, (long) sz, PH_OFF(p)) == (long) sz) {
+                    out[sz-1] = 0;
+                    found = out[0] != 0;
+                }
+                break;
+            }
+        }
+    }
+    sc(N_close, fd, 0, 0, 0, 0, 0);
+    return found;
+}
+/* proot --prx-escape (contract 4-2): what an escape exec needs. Only ever set by esc_resolve(). */
+struct esc {
+    const char*loader;
+    const char*libpath;
+    const char*tramp;
+};
+/* Escape targets: the trampoline is the guest's /usr/bin/true; the loader is PRX_LOADER if set, else the
+   PT_INTERP of that trampoline. 0 when either is missing, so the exec keeps the plain proot behaviour. */
+static int esc_resolve(struct ar*a, struct esc*ex) {
+    char tb[PM], ib[PM], lb[PM];
+    const char*th, *lh;
+    if (!g_shim[0] || tr(AT_FDCWD, "/usr/bin/true", tb, 1, &th) < 0) return 0;
+    if (SC3(N_faccessat, AT_FDCWD, th, X_OK) != 0) return 0;
+    if (g_loader[0]) {
+        lh = g_loader;
+    } else {
+        if (!elf_interp_of(th, ib, sizeof ib)) return 0;
+        if (tr(AT_FDCWD, ib, lb, 1, &lh) < 0) return 0;
+    }
+    if (SC3(N_faccessat, AT_FDCWD, lh, X_OK) != 0) return 0;
+    ex->tramp = acat(a, th, "");
+    ex->loader = acat(a, lh, "");
+    ex->libpath = g_libpath;
+    return ex->tramp && ex->loader;
+}
+/* ex != NULL: an escape exec. Stripped variables are kept as PRX_ESC__NAME, the trampoline's own knobs are added. */
+static char**mkenv_proot(struct ar*a, char*const envp[], const struct esc*ex) {
     int n = 0;
     while (envp && envp[n]) n++;
-    char**ne = am(a, (size_t)(n+4)*sizeof (char*));
+    char**ne = am(a, (size_t)(2*n+56)*sizeof (char*));
     if (!ne) return NULL;
     /* proot's temp dir: g_proot_tmp, else a writable TMPDIR, else /tmp (works for dynamic PRX_PROOT too) */
     const char*ptmp = g_proot_tmp;
@@ -537,8 +600,11 @@ static char**mkenv_proot(struct ar*a, char*const envp[]) {
     int k = 0, has_ptmp = 0;
     for (int i = 0; i<n; i++) {
         const char*e = envp[i];
+        /* an outer escape's bookkeeping never travels on; with an escape, a stripped variable is carried as PRX_ESC__NAME */
+        if (is_esc(e)) continue;
+        if (is_ours(e)) continue;
         /* BASH_ENV: the argv[0]-preserving "bash -c" wrapper must not source it before the target runs */
-        if (is_ours(e) || envmatch(e, "LD_LIBRARY_PATH") || envmatch(e, "BASH_ENV")) continue;
+        if (envmatch(e, "LD_LIBRARY_PATH") || envmatch(e, "BASH_ENV")) continue;
         if (envmatch(e, "GCONV_PATH") && val_has_root(e+11)) {
             char*s = strip_root_segs(a, e+11);
             if (!s) return NULL;
@@ -564,6 +630,22 @@ static char**mkenv_proot(struct ar*a, char*const envp[]) {
             has_ptmp = 1;
         }
         ne[k++] = envp[i];
+    }
+    if (ex) {
+        /* carry what a native child would get (mkenv), built from the shim's own state: an empty envp
+           (env -i) must still restore PRX_ROOTFS, LD_PRELOAD, GLIBC_TUNABLES and the rest */
+        char**nat = mkenv(a, envp, 0, NULL);
+        if (!nat) return NULL;
+        for (int i = 0; nat[i]; i++) {
+            const char*e = nat[i];
+            if (envmatch(e, "PRX_SESSION")) continue;
+            int in_envp = 0;
+            for (int j = 0; j<n && !in_envp; j++) in_envp = (strcmp(envp[j], e) == 0);
+            if (is_ours(e) || !in_envp) ne[k++] = acat(a, "PRX_ESC__", e);
+        }
+        ne[k++] = acat(a, "PRX_ESC_LOADER=", ex->loader);
+        ne[k++] = acat(a, "PRX_ESC_LIBPATH=", ex->libpath);
+        ne[k++] = acat(a, "PRX_ESC_TRAMP=", ex->tramp);
     }
     if (g_sess[0]) ne[k++] = acat(a, "PRX_SESSION=", g_sess);
     if (!has_ptmp) ne[k++] = acat(a, "PROOT_TMP_DIR=", ptmp);
@@ -594,7 +676,7 @@ static const char*guest_exec_exists(const char*p1, const char*p2) {
     }
     return NULL;
 }
-static char**build_proot_argv(struct ar*a, const char*proot_bin, const char*gp, char*const av[], int argc, const char*guest_ldlp, const char*cwd_override) {
+static char**build_proot_argv(struct ar*a, const char*proot_bin, const char*gp, char*const av[], int argc, const char*guest_ldlp, const char*cwd_override, int esc) {
     char**nv = am(a, (size_t)(argc+2*g_nb+64)*sizeof (char*));
     if (!nv) return NULL;
     int k = 0;
@@ -619,6 +701,7 @@ static char**build_proot_argv(struct ar*a, const char*proot_bin, const char*gp, 
             q = e;
         }
     }
+    if (esc) nv[k++] = "--prx-escape";
     if (g_fake) {
         nv[k++] = "-0";
     } else if (g_user) {
@@ -926,11 +1009,14 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
         if (proot_active && (!have || is_go || proot_list_match(eff_force, gp, h))) {
             exec_cred_prepare(h);
             const char*guest_ldlp = extract_guest_ldlp(a, envp);
-            char**pv = build_proot_argv(a, eff_proot, gp, av, argc, guest_ldlp, cwd_override);
+            /* only static targets escape: a dynamic one is here because it is forced or Go, and stays traced */
+            struct esc ex;
+            int esc = !have && eff_escape(envp) && esc_resolve(a, &ex);
+            char**pv = build_proot_argv(a, eff_proot, gp, av, argc, guest_ldlp, cwd_override, esc);
             if (!pv) return (int) fail(ENOMEM);
             *op = eff_proot;
             *oa = pv;
-            *oe = mkenv_proot(a, envp);
+            *oe = mkenv_proot(a, envp, esc ? &ex : NULL);
             return*oe ? 0 : (int) fail(ENOMEM);
         }
         if (!have) {

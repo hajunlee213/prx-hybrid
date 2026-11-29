@@ -12,6 +12,7 @@
 #define N_renameat 38
 #define N_truncate 45
 #define N_faccessat 48
+#define N_exit_group 94
 #define N_chdir 49
 #define N_fchmodat 53
 #define N_fchownat 54
@@ -109,6 +110,7 @@
 #define N_readlinkat 267
 #define N_fchmodat 268
 #define N_faccessat 269
+#define N_exit_group 231
 #define N_utimensat 280
 #define N_pipe2 293
 #define N_renameat2 316
@@ -190,6 +192,7 @@
 #define N_readlinkat 305
 #define N_fchmodat 306
 #define N_faccessat 307
+#define N_exit_group 252
 #define N_utimensat 320
 #define N_pipe2 331
 #define N_renameat2 353

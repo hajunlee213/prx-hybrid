@@ -142,7 +142,23 @@ its full path as argv[0].
 .TP
 .B PRX_PROOT
 Path to a \fBproot\fR binary used as automatic fallback for static or Go ELF
-binaries, or \fB0\fR to disable fallback (default: auto-detected from PATH).
+binaries, or \fB0\fR to disable fallback (default: auto-detected from PATH,
+\fBproot-prx\fR first, then \fBproot\fR).
+.TP
+.B PRX_PROOT_ESCAPE
+Set to 0 to turn off the proot escape (default 1). The escape is used only when
+the proot binary offers \fB\-\-prx\-escape\fR in its \fB\-\-help\fR text, as the
+\fBproot-prx\fR build does. A static target then runs under proot with the
+flag, and a dynamically linked program that proot starts is handed back to the
+shim and runs natively, outside ptrace. Upstream and Termux proot keep the whole
+tree under ptrace. Passed to the shim by \fBprx\fR when the escape applies.
+.TP
+.B PRX_ESC_*
+Internal to the proot escape, not for users. \fBPRX_ESC__\fINAME\fR carries a
+variable that the shim strips for proot. \fBPRX_ESC_LOADER\fR,
+\fBPRX_ESC_LIBPATH\fR, \fBPRX_ESC_TRAMP\fR and \fBPRX_ESC_EXEC\fR are the
+parameters of the escape exec.
+The shim removes them from every child it starts.
 .TP
 .B PRX_PROOT_FORCE
 Colon-separated list of guest paths or basenames forced to run via \fBproot\fR.
@@ -208,6 +224,10 @@ fail. Either log in with the default fake root (\fBprx login\fR NAME, without
 \fB\-\-no\-root\-id\fR), or run \fBsudo\fR from a dynamically linked shell
 outside
 the proot-run process.
+.PP
+The proot escape needs a proot that offers \fB\-\-prx\-escape\fR
+(\fBproot-prx\fR). Upstream and Termux proot keep the whole process tree under
+ptrace.
 .PP
 With proot 5.4.0 on some newer kernels (seen on Linux 7.0), proot's seccomp
 acceleration makes the proot fallback exit with status 255 and no message.

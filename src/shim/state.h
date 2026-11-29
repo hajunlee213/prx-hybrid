@@ -14,6 +14,8 @@ static char g_proot_skip[4096];
 static char g_proot_flags[256];
 /* 1 when the proot in use is Termux's (accepts the '!' no-dereference suffix on -b binds) */
 static int g_proot_noderef;
+/* 1 when the proot in use takes --prx-escape (dynamic programs started under it go back to the shim) */
+static int g_proot_escape;
 #define BENV 16384
 static char g_bindenv[BENV];
 static int g_noargv0;

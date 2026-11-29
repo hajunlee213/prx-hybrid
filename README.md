@@ -82,6 +82,8 @@ Always pass `--sha256`; without it the archive's integrity is not verified. See 
 | `PRX_SHIM_CFLAGS` | Extra shim compiler flags; run `prx build` afterwards. |
 | `PRX_DNS` | Guest nameservers (IPv4/IPv6), separated by `,`, `;` or blanks. |
 | `PRX_QEMU` | Specific `qemu-user` binary; `PRX_QEMU=pemu` selects the built-in emulator. |
+| `PRX_PROOT` | proot binary for the static and Go fallback; `0` disables it. Default: `proot-prx` in `PATH`, else `proot`. |
+| `PRX_PROOT_ESCAPE` | `0` turns off the proot escape (see [proot fallback](#proot-fallback)). |
 | `PRX_NO_ARGV0` | `1` never passes `--argv0` to the loader (auto-detected for glibc < 2.33). |
 | `PRX_KEEP` | `1` leaves guest processes running after `prx login` exits. |
 | `PEMU_JIT` | `0` disables the pemu JIT (pass with `-e PEMU_JIT=0`). |
@@ -118,6 +120,12 @@ A small user-mode emulator that can stand in for `qemu-user` when running a root
 - Not implemented: threads in `pemu.c`, AVX/AVX2/FMA/BMI/AES, most NEON/SVE, 32-bit guests.
 - Not a security boundary; use `qemu-user` for anything serious.
 
+## proot fallback
+
+A static or Go binary bypasses the shim (no libc to preload, or raw syscalls), so `prx` runs it under [proot](https://github.com/termux/proot). Everything that process starts stays under proot's ptrace, which costs a lot on file-heavy or exec-heavy work.
+
+With `proot-prx`, a proot build that accepts `--prx-escape`, a dynamically linked program started under proot is handed back to the shim and runs natively. Only static and Go programs stay traced. The escape is on when proot's `--help` offers `--prx-escape`; `PRX_PROOT_ESCAPE=0` turns it off. Upstream and Termux proot keep the whole tree under ptrace.
+
 ## Known limits
 
 - Not a security boundary: LD_PRELOAD + loader patching can be bypassed by static or raw-syscall binaries.
@@ -127,6 +135,10 @@ A small user-mode emulator that can stand in for `qemu-user` when running a root
 - With proot 5.4.0 on some newer kernels (seen on Linux 7.0), proot's seccomp acceleration makes the proot fallback exit with status 255 and no message. Pass `-e PROOT_NO_SECCOMP=1` to `prx login`; setting it in the host environment is not forwarded to proot.
 
 ## Changelog
+
+### Unreleased
+
+- **Added:** proot escape: with a proot that takes `--prx-escape` (`proot-prx`), dynamic programs started under the proot fallback run natively again; `PRX_PROOT_ESCAPE=0` disables it. `PRX_PROOT` auto-detection tries `proot-prx` before `proot`.
 
 ### 1.0.1
 

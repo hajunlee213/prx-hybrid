@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Smoke tests: no root, no network, no real rootfs needed.
+# PRX_TEST_GLIBC_ROOTFS=DIR (a glibc rootfs, only read) also runs the proot-escape checks through
+# the real loader; without it those checks are skipped. The shim cannot be preloaded into bionic
+# (Termux) processes, so the shim-side checks need a glibc rootfs on any host.
 set -eu
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 T="$HERE/tests/.tmp"
@@ -25,11 +28,11 @@ bash -n "$PRX" && ok "bash -n prx"
 [ "$("$PRX" --version)" = "prx $(sed -n 's/^PRX_VERSION=//p' "$PRX")" ] && ok "--version"
 "$PRX" help | grep -q 'prx install NAME' && ok "help"
 [ "$("$PRX" -V)" = "$("$PRX" --version)" ] && [ "$("$PRX" version)" = "$("$PRX" --version)" ] && ok "-V and version match --version"
-for w in PRX_KEEP PRX_QEMU=pemu PEMU_JIT PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR '\-\-sha256' '\-\-no-root-id' '\-\-no-seccomp' PRX_SECCOMP PRX_SHIM_CFLAGS '\-\-trace' '\-V'; do
+for w in PRX_KEEP PRX_QEMU=pemu PEMU_JIT PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR '\-\-sha256' '\-\-no-root-id' '\-\-no-seccomp' PRX_SECCOMP PRX_SHIM_CFLAGS '\-\-trace' '\-V' PRX_PROOT_ESCAPE proot-prx; do
   "$PRX" help | grep -q -e "$w" || fail "help does not mention $w"
 done
 ok "help documents every option and environment variable"
-for w in PRX_KEEP PEMU_JIT PRX_QEMU QEMU_CPU PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR PRX_HOME PRX_PROOT_FORCE PRX_PROOT_NODEREF PRX_PROOT_TMP; do
+for w in PRX_KEEP PEMU_JIT PRX_QEMU QEMU_CPU PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR PRX_HOME PRX_PROOT_FORCE PRX_PROOT_NODEREF PRX_PROOT_TMP PRX_PROOT_ESCAPE; do
   grep -q -e "$w" "$HERE/man/prx.1" || fail "man page does not mention $w"
 done
 ok "man page documents the environment variables"
@@ -494,6 +497,33 @@ if echo "$w" | grep -qxF "PRX_PROOT_FORCE=$PRESET:confentry:hostent"; then ok "h
 w="$(nlaunch pn "$T/mock/proot-plain" --no-proot-fallback -e PRX_PROOT_FORCE=mytool)"
 if [ "$(echo "$w" | grep -c '^PRX_PROOT_FORCE=')" = 1 ] && echo "$w" | grep -qxF 'PRX_PROOT_FORCE=mytool'; then ok "-e PRX_PROOT_FORCE passed unchanged without proot fallback"; else fail "-e PRX_PROOT_FORCE passed unchanged without proot fallback ($w)"; fi
 
+# proot --prx-escape, prx side (contract 4-2): the flag is passed only when proot's --help offers it,
+# PRX_PROOT_ESCAPE=0 turns it off, and proot-prx in PATH is preferred to proot
+mkmock "$T/mock/proot-esc" "proot 5.4.0 (mock)" "  --prx-escape      hand dynamic programs back to the shim (mock)"
+w="$(nlaunch pn "$T/mock/proot-esc")"
+if echo "$w" | grep -qxF 'PRX_PROOT_ESCAPE=1'; then ok "PRX_PROOT_ESCAPE=1 when proot --help shows --prx-escape"; else fail "PRX_PROOT_ESCAPE=1 when proot --help shows --prx-escape ($w)"; fi
+w="$(PRX_PROOT_ESCAPE=0 nlaunch pn "$T/mock/proot-esc")"
+if echo "$w" | grep -q '^PRX_PROOT_ESCAPE='; then fail "PRX_PROOT_ESCAPE=0 disables the escape ($w)"; else ok "PRX_PROOT_ESCAPE=0 disables the escape"; fi
+w="$(nlaunch pn "$T/mock/proot-esc" -e PRX_PROOT_ESCAPE=0)"
+if [ "$(echo "$w" | grep '^PRX_PROOT_ESCAPE=' | tail -n 1)" = PRX_PROOT_ESCAPE=0 ]; then ok "-e PRX_PROOT_ESCAPE=0 is the last setting"; else fail "-e PRX_PROOT_ESCAPE=0 is the last setting ($w)"; fi
+w="$(nlaunch pn "$T/mock/proot-plain")"
+if echo "$w" | grep -q '^PRX_PROOT_ESCAPE='; then fail "no PRX_PROOT_ESCAPE for a proot without --prx-escape"; else ok "no PRX_PROOT_ESCAPE for a proot without --prx-escape"; fi
+w="$(nlaunch pn "$T/mock/proot-esc" --no-proot-fallback)"
+if echo "$w" | grep -q '^PRX_PROOT_ESCAPE='; then fail "--no-proot-fallback sets no escape"; else ok "--no-proot-fallback sets no escape"; fi
+mkdir -p "$T/mock/bin-both" "$T/mock/bin-plain"
+mkmock "$T/mock/bin-both/proot-prx" "proot 5.4.0 (mock)" "  --prx-escape      hand dynamic programs back to the shim (mock)"
+mkmock "$T/mock/bin-both/proot" "proot 5.1.107.101 (mock)"
+mkmock "$T/mock/bin-plain/proot" "proot 5.1.107.101 (mock)"
+autow() {  # DIR: launch words of a login whose PRX_PROOT comes from auto-detection, with DIR first in PATH
+  PATH="$1:$PATH" bash -x "$PRX" login pn --no-seccomp -- true 2>&1 >/dev/null | { grep -F ' env -i ' || true; } | tr ' ' '\n'
+}
+w="$(autow "$T/mock/bin-both")"
+if echo "$w" | grep -qxF "PRX_PROOT=$T/mock/bin-both/proot-prx" && echo "$w" | grep -qxF 'PRX_PROOT_ESCAPE=1'; then ok "proot-prx in PATH is preferred to proot (escape on)"; else fail "proot-prx in PATH is preferred to proot ($w)"; fi
+if [ -z "$(command -v proot-prx 2>/dev/null || true)" ]; then
+  w="$(autow "$T/mock/bin-plain")"
+  if echo "$w" | grep -qxF "PRX_PROOT=$T/mock/bin-plain/proot" && ! echo "$w" | grep -q '^PRX_PROOT_ESCAPE='; then ok "proot is the auto-detected fallback (no escape)"; else fail "proot is the auto-detected fallback ($w)"; fi
+fi
+
 # install must not replace the guest's ldconfig with a stub
 mkdir -p "$T/fsl/etc" "$T/fsl/usr/sbin"
 echo test > "$T/fsl/etc/os-release"; echo REAL-LDCONFIG > "$T/fsl/usr/sbin/ldconfig"
@@ -586,6 +616,133 @@ reap_res=skip; [ "$have_tracer" = 1 ] && reap_case
 reap_report "prx_reap kills a PRX_SESSION tracer and its traced child, and spares other sessions"
 reap_res=skip; [ "$have_tracer" = 1 ] && reap_case clean
 reap_report "prx_reap kills a traced child that dropped PRX_SESSION (tracer held back until tracees die)"
+
+# proot --prx-escape, shim side (contract 4-2), through a real glibc loader. Needs a glibc rootfs with
+# /usr/bin/bash and /usr/bin/true: PRX_TEST_GLIBC_ROOTFS=DIR. The rootfs is only read; everything the
+# test writes goes under $T. The proot stand-in records its argv and environment instead of running.
+ESC_GR="${PRX_TEST_GLIBC_ROOTFS:-}"
+ESC_ARCH="$(uname -m)"
+case "$ESC_ARCH" in aarch64) ESC_LDN=ld-linux-aarch64.so.1 ;; x86_64) ESC_LDN=ld-linux-x86-64.so.2 ;; *) ESC_LDN= ;; esac
+if [ -n "$ESC_GR" ] && [ -d "$ESC_GR" ] && [ -n "$ESC_LDN" ] && [ -x "$ESC_GR/usr/bin/bash" ] && [ -x "$ESC_GR/usr/bin/true" ] && [ -f "$SHIMSO" ] && [ -n "$CCB" ]; then
+ESC_GR="$(readlink -f "$ESC_GR")"
+EG="$T/esc"; EB="$EG/bind"; EDUMP="$EG/dump"; EFAKE="$EG/mock/proot-esc"
+rm -rf "$EG"; mkdir -p "$EB" "$EG/mock"
+ESC_LP="$ESC_GR/usr/lib/$ESC_ARCH-linux-gnu:$ESC_GR/lib/$ESC_ARCH-linux-gnu"
+ESC_LD="$ESC_GR/lib/$ESC_LDN"; [ -e "$ESC_LD" ] || ESC_LD="$ESC_GR/lib64/$ESC_LDN"
+ESC_PL="$ESC_LD"
+if [ "$ESC_ARCH" = aarch64 ] && [ -x "$HOME/.local/share/prx/lib/ldpatch" ]; then
+  "$HOME/.local/share/prx/lib/ldpatch" "$ESC_LD" "$EG/ld-patched" >/dev/null && ESC_PL="$EG/ld-patched"
+fi
+ESC_NOTE='__asm__(".section .note.go.buildid,\"a\",%note\n.p2align 2\n.long 3\n.long 4\n.long 4\n.asciz \"Go\"\n.p2align 2\n.long 0x12345678\n.previous\n");'
+printf 'void _start(void) { __builtin_trap(); }\n' > "$EG/static.c"
+printf '%s\nvoid _start(void) { __builtin_trap(); }\n' "$ESC_NOTE" > "$EG/gostatic.c"
+printf '%s\nint main(void) { return 0; }\n' "$ESC_NOTE" > "$EG/godyn.c"
+"$CCB" -O2 -static -nostdlib -o "$EB/static-x" "$EG/static.c" 2>"$EG/cc.err" || { cat "$EG/cc.err" >&2; fail "escape test: static target builds"; }
+"$CCB" -O2 -static -nostdlib -o "$EB/static-go" "$EG/gostatic.c" 2>"$EG/cc.err" || { cat "$EG/cc.err" >&2; fail "escape test: static Go target builds"; }
+"$CCB" -O2 -o "$EB/dyn-go" "$EG/godyn.c" 2>"$EG/cc.err" || { cat "$EG/cc.err" >&2; fail "escape test: dynamic Go target builds"; }
+{ printf '#!%s\n' "$(command -v bash)"
+  printf '%s\n' 'case "$1" in --help) echo "  --prx-escape      (mock)"; exit 0 ;; esac'
+  printf '%s\n' '{ for a in "$@"; do printf "ARG %s\n" "$a"; done; while IFS= read -r -d "" kv; do printf "ENV %s\n" "$kv"; done < /proc/self/environ; } > DUMPFILE'
+  printf '%s\n' 'exit 0'
+} > "$EFAKE"
+sed -i "s|DUMPFILE|$EDUMP|" "$EFAKE"
+chmod +x "$EFAKE"
+esc_run() {  # [NAME=VAL ...] -- BASH_COMMAND: one glibc command started the way prx starts one (shim preloaded)
+  local -a ev=()
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do ev+=("$1"); shift; done
+  shift
+  env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    "PRX_ROOTFS=$ESC_GR" "PRX_SHIM=$SHIMSO" "LD_PRELOAD=$SHIMSO" "PRX_LIBPATH=$ESC_LP" \
+    "PRX_LOADER=$ESC_PL" PRX_SECCOMP=1 GLIBC_TUNABLES=glibc.pthread.rseq=0 \
+    "PRX_BIND=/opt/prx-esc=$EB" "PRX_PROOT=$EFAKE" ${ev[@]+"${ev[@]}"} \
+    "$ESC_PL" --library-path "$ESC_LP" "$ESC_GR/usr/bin/bash" -c "$1"
+}
+# the environment proot rebuilds for the trampoline from one dump: PRX_ESC__X -> X, PRX_ESC_* dropped
+esc_restore() {
+  local line kv
+  while IFS= read -r line; do
+    case "$line" in "ENV "*) ;; *) continue ;; esac
+    kv="${line#ENV }"
+    case "$kv" in PRX_ESC__*) printf '%s\n' "${kv#PRX_ESC__}" ;; PRX_ESC_*) ;; *) printf '%s\n' "$kv" ;; esac
+  done < "$EDUMP"
+}
+esc_val() { sed -n "s/^ENV $1=//p" "$EDUMP" | head -n 1; }
+
+# 1. a static target goes to proot with --prx-escape, PRX_ESC_* and the PRX_ESC__ carriers; stale values lose
+rm -f "$EDUMP"
+esc_run PRX_PROOT_ESCAPE=1 PRX_ESC_TRAMP=stale PRX_ESC__FOO=1 -- 'exec /opt/prx-esc/static-x' || true
+if [ -f "$EDUMP" ] && grep -qxF 'ARG --prx-escape' "$EDUMP" \
+   && grep -qxF "ENV PRX_ESC_TRAMP=$ESC_GR/usr/bin/true" "$EDUMP" && grep -qxF "ENV PRX_ESC_LOADER=$ESC_PL" "$EDUMP" \
+   && grep -qxF "ENV PRX_ESC_LIBPATH=$ESC_LP" "$EDUMP" && grep -qxF "ENV PRX_ESC__LD_PRELOAD=$SHIMSO" "$EDUMP" \
+   && grep -qxF "ENV PRX_ESC__PRX_ROOTFS=$ESC_GR" "$EDUMP" && grep -qxF 'ENV PRX_ESC__PRX_PROOT_ESCAPE=1' "$EDUMP" \
+   && ! grep -Eq 'stale|PRX_ESC__FOO|^ENV (LD_PRELOAD|PRX_ROOTFS|PRX_ESC_EXEC)=' "$EDUMP"; then
+  ok "static target under proot: --prx-escape, PRX_ESC_* and PRX_ESC__ carriers (stale values replaced)"
+else fail "static target under proot: --prx-escape, PRX_ESC_* and PRX_ESC__ carriers ($(cat "$EDUMP" 2>/dev/null | head -n 3))"; fi
+esc_restore > "$EG/restore.txt"
+ESC_RENV=(); mapfile -t ESC_RENV < "$EG/restore.txt"
+ESC_LDR="$(esc_val PRX_ESC_LOADER)"; ESC_LIB="$(esc_val PRX_ESC_LIBPATH)"; ESC_TRAMP="$(esc_val PRX_ESC_TRAMP)"
+esc_tramp() { env -i "${ESC_RENV[@]}" PRX_ESC_EXEC=1 "$ESC_LDR" --library-path "$ESC_LIB" "$ESC_TRAMP" --prx-esc "$@"; }
+# 1b. the trampoline always gets the shim, even when the guest dropped LD_PRELOAD before its exec
+rm -f "$EDUMP"
+esc_run PRX_PROOT_ESCAPE=1 -- 'unset LD_PRELOAD; exec /opt/prx-esc/static-x' || true
+if [ -f "$EDUMP" ] && grep -qxF "ENV PRX_ESC__LD_PRELOAD=$SHIMSO" "$EDUMP"; then
+  ok "escape carries the shim as LD_PRELOAD even when the guest dropped it"
+else fail "escape carries the shim as LD_PRELOAD even when the guest dropped it"; fi
+
+# 2. trampoline, dynamic guest: runs natively (no proot, TracerPid 0)
+rm -f "$EDUMP"
+out="$(esc_tramp /usr/bin/bash bash -c 'echo ok; grep TracerPid /proc/self/status' 2>&1)" || true
+if echo "$out" | grep -qx ok && echo "$out" | grep -q 'TracerPid:[[:space:]]*0$' && [ ! -e "$EDUMP" ]; then
+  ok "trampoline runs a dynamic guest natively (TracerPid 0, no proot)"
+else fail "trampoline runs a dynamic guest natively ($out)"; fi
+
+# 3. trampoline, static guest: back under proot, with the escape flag again
+rm -f "$EDUMP"
+esc_tramp /opt/prx-esc/static-x static-x || true
+if [ -f "$EDUMP" ] && grep -qxF 'ARG --prx-escape' "$EDUMP" && grep -qxF 'ARG /opt/prx-esc/static-x' "$EDUMP"; then
+  ok "trampoline sends a static guest back under proot (with --prx-escape)"
+else fail "trampoline sends a static guest back under proot (with --prx-escape)"; fi
+
+# 4. trampoline, missing guest: exit 127 and 'prx: PATH: strerror' on stderr
+rc=0; err="$(esc_tramp /usr/bin/nope nope 2>&1 >/dev/null)" || rc=$?
+if [ "$rc" = 127 ] && [ "$err" = "prx: /usr/bin/nope: No such file or directory" ]; then
+  ok "trampoline: missing guest exits 127 with 'prx: PATH: strerror'"
+else fail "trampoline: missing guest exits 127 with 'prx: PATH: strerror' (rc=$rc err=$err)"; fi
+
+# 5. a native child (dynamic guest, started by the shim) never sees PRX_ESC_*
+out="$(esc_run PRX_ESC_TRAMP=stale PRX_ESC__FOO=1 PRX_ESC_EXEC=1 -- 'exec /usr/bin/env' 2>&1)" || true
+if echo "$out" | grep -q '^PATH=' && ! echo "$out" | grep -q PRX_ESC; then ok "native child never sees PRX_ESC_*"; else fail "native child never sees PRX_ESC_* ($out)"; fi
+
+# 6. no escape without PRX_PROOT_ESCAPE=1: unset, and explicitly 0
+for v in unset 0; do
+  rm -f "$EDUMP"
+  if [ "$v" = 0 ]; then esc_run PRX_PROOT_ESCAPE=0 -- 'exec /opt/prx-esc/static-x' || true; else esc_run -- 'exec /opt/prx-esc/static-x' || true; fi
+  if [ -f "$EDUMP" ] && ! grep -q -e '--prx-escape' "$EDUMP" && ! grep -q '^ENV PRX_ESC' "$EDUMP"; then ok "no escape when PRX_PROOT_ESCAPE is $v"; else fail "no escape when PRX_PROOT_ESCAPE is $v"; fi
+done
+
+# 7. a dynamic target forced under proot stays traced (no escape); an unforced one runs natively
+rm -f "$EDUMP"
+esc_run PRX_PROOT_ESCAPE=1 PRX_PROOT_FORCE=true -- 'exec /usr/bin/true' || true
+if [ -f "$EDUMP" ] && ! grep -q -e '--prx-escape' "$EDUMP" && ! grep -q '^ENV PRX_ESC' "$EDUMP"; then ok "forced dynamic target stays under proot (no escape)"; else fail "forced dynamic target stays under proot (no escape)"; fi
+rm -f "$EDUMP"
+esc_run PRX_PROOT_ESCAPE=1 -- 'exec /usr/bin/true' || true
+if [ ! -e "$EDUMP" ]; then ok "unforced dynamic target runs natively (no proot)"; else fail "unforced dynamic target runs natively (no proot)"; fi
+
+# 8. Go: a static Go binary escapes, a dynamic Go binary stays under proot
+rm -f "$EDUMP"
+esc_run PRX_PROOT_ESCAPE=1 -- 'exec /opt/prx-esc/static-go' || true
+if [ -f "$EDUMP" ] && grep -qxF 'ARG --prx-escape' "$EDUMP"; then ok "static Go target escapes (--prx-escape)"; else fail "static Go target escapes (--prx-escape)"; fi
+rm -f "$EDUMP"
+esc_run PRX_PROOT_ESCAPE=1 -- 'exec /opt/prx-esc/dyn-go' || true
+if [ -f "$EDUMP" ] && ! grep -q -e '--prx-escape' "$EDUMP"; then ok "dynamic Go target stays under proot (no --prx-escape)"; else fail "dynamic Go target stays under proot (no --prx-escape)"; fi
+
+# 9. without PRX_LOADER, the escape loader is the guest trampoline's PT_INTERP, translated into the rootfs
+rm -f "$EDUMP"
+esc_run PRX_PROOT_ESCAPE=1 PRX_LOADER= -- 'exec /opt/prx-esc/static-x' || true
+if [ -f "$EDUMP" ] && grep -q "^ENV PRX_ESC_LOADER=$ESC_GR/.*ld-linux" "$EDUMP"; then ok "escape loader falls back to the trampoline's PT_INTERP"; else fail "escape loader falls back to the trampoline's PT_INTERP"; fi
+else
+ok "proot escape, shim side: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
+fi
 
 "$PRX" remove pn >/dev/null 2>&1 || true
 "$PRX" remove pq >/dev/null 2>&1 || true
