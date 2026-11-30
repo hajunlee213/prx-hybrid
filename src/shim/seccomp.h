@@ -28,6 +28,10 @@ static long seccomp_nnp(int(*f)(int, unsigned long, unsigned long, unsigned long
 #define SECCOMP_ON() (g_seccomp)
 extern int sigaction(int, const void*, void*);
 static int g_inst;
+/* svcpatch.h: SIGTRAP is the patcher's while its svc sites are patched (the app's disposition stays virtual) */
+static int svc_trap_act(const void*act, void*old);
+static int svc_trap_signal(void*h, void**old);
+static int svc_trap_mask(void);
 #if defined(__aarch64__)
 #define UC_RET_OFF 184
 #elif defined(__i386__)
@@ -125,6 +129,7 @@ static long seccomp_nnp(int(*f)(int, unsigned long, unsigned long, unsigned long
 EXP int sigaction(int sig, const void*act, void*old) {
     static int(*f)(int, const void*, void*);
     if (!f) f = nextsym("sigaction");
+    if (sig == 5 && svc_trap_act(act, old)) return 0;
     if (sig == 31 && g_rl && g_seccomp && !g_inst) {
         if (old) memset(old, 0, sizeof (struct ksa));
         return 0;
@@ -133,20 +138,26 @@ EXP int sigaction(int sig, const void*act, void*old) {
 }
 EXP void*signal(int sig, void*h) {
     static void*(*f)(int, void*);
+    void*old = NULL;
     if (!f) f = nextsym("signal");
+    if (sig == 5 && svc_trap_signal(h, &old)) return old;
     if (sig == 31 && g_rl && g_seccomp) return NULL;
     return f(sig, h);
 }
 EXP void*bsd_signal(int sig, void*h) {
     static void*(*f)(int, void*);
+    void*old = NULL;
     if (!f) f = nextsym("bsd_signal");
+    if (sig == 5 && svc_trap_signal(h, &old)) return old;
     if (sig == 31 && g_rl && g_seccomp) return NULL;
     return f(sig, h);
 }
 static const void*unblock_sys(const void*set, int how, u8*tmp) {
-    if (!g_rl || !g_seccomp || !set || (how != 0 && how != 2)) return set;
+    int sys = g_rl && g_seccomp, trap = svc_trap_mask();
+    if ((!sys && !trap) || !set || (how != 0 && how != 2)) return set;
     memcpy(tmp, set, 128);
-    tmp[3] &= (u8)~(1u<<6);
+    if (sys) tmp[3] &= (u8)~(1u<<6);
+    if (trap) tmp[0] &= (u8)~(1u<<4);   /* SIGTRAP: never blocked while the svc patch is on */
     return tmp;
 }
 EXP int sigprocmask(int how, const void*set, void*old) {

@@ -47,6 +47,50 @@ int main(int argc, char**argv) {
         afree(&a);
     }
 
+    /* PRX_SVCPATCH: the list and debug switch reach a native child, are not passed to a native exec */
+    {
+        char *svc_env[] = {"PRX_ROOTFS=/r", "PRX_SHIM=/s.so", "PRX_SVCPATCH=ruff:bun", "PRX_SVCPATCH_DEBUG=1", NULL};
+        struct ar a = {{0}, 0};
+        g_inited = 0;
+        prx_do_init(svc_env);
+        if (strcmp(g_svcpatch, "ruff:bun") != 0 || g_svc_dbg != 1) bad |= 1024;
+        char **ne = mkenv(&a, svc_env, 0, NULL);
+        int f_list = 0, f_dbg = 0;
+        for (int i = 0; ne && ne[i]; i++) {
+            if (strcmp(ne[i], "PRX_SVCPATCH=ruff:bun") == 0) f_list = 1;
+            if (strcmp(ne[i], "PRX_SVCPATCH_DEBUG=1") == 0) f_dbg = 1;
+        }
+        if (!f_list || !f_dbg) bad |= 2048;
+        afree(&a);
+        a.n = 0;
+        ne = mkenv(&a, svc_env, 1, NULL);
+        for (int i = 0; ne && ne[i]; i++)
+            if (envmatch(ne[i], "PRX_SVCPATCH")) bad |= 4096;
+        afree(&a);
+        if (!is_ours("PRX_SVCPATCH=x") || !is_ours("PRX_SVCPATCH_DEBUG=1") || is_ours("PRX_SVCPATCHES=1")) bad |= 8192;
+    }
+#if defined(__aarch64__)
+    /* svcpatch: static syscall numbers of the svc sites (movz x8|w8 straight line, <= 8 words up) */
+    {
+        static const u32 a_mov[3] = {0xd2800708u /* movz x8,#56 */, 0xd503201fu, 0xd4000001u};
+        static const u32 b_movw[2] = {0x52800228u /* movz w8,#17 */, 0xd4000001u};
+        static const u32 c_bl[3] = {0xd2800708u, 0x94000000u /* bl */, 0xd4000001u};
+        static const u32 d_ldr[2] = {0xf94003e8u /* ldr x8,[sp] */, 0xd4000001u};
+        static const u32 e_clone[2] = {0xd2801b88u /* movz x8,#220 */, 0xd4000001u};
+        static const u32 f_mov[2] = {0xaa0003e8u /* mov x8,x0 */, 0xd4000001u};
+        static const u32 g_far[10] = {0xd2800708u, 0xd503201fu, 0xd503201fu, 0xd503201fu, 0xd503201fu,
+                                      0xd503201fu, 0xd503201fu, 0xd503201fu, 0xd503201fu, 0xd4000001u};
+        if (svc_static_nr((u64) &a_mov[2], (u64) &a_mov[0]) != 56) bad |= 16384;
+        if (svc_static_nr((u64) &b_movw[1], (u64) &b_movw[0]) != 17) bad |= 32768;
+        if (svc_static_nr((u64) &c_bl[2], (u64) &c_bl[0]) != -1) bad |= 65536;
+        if (svc_static_nr((u64) &d_ldr[1], (u64) &d_ldr[0]) != -1) bad |= 131072;
+        if (svc_static_nr((u64) &e_clone[1], (u64) &e_clone[0]) != 220 || svc_in_set(220)) bad |= 262144;
+        if (svc_static_nr((u64) &f_mov[1], (u64) &f_mov[0]) != -1) bad |= 524288;
+        if (svc_static_nr((u64) &g_far[9], (u64) &g_far[0]) != -1) bad |= 1048576;
+        if (!svc_in_set(N_openat) || !svc_in_set(N_rt_sigprocmask) || svc_in_set(N_read)) bad |= 2097152;
+    }
+#endif
+
     printf("%d\n", bad);
     return bad ? 1 : 0;
 }

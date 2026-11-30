@@ -71,6 +71,12 @@ Environment:
   PRX_PROOT_PRESET=0|1
                     1 = merge built-in inline-syscall preset and proot-force.conf (default 1)
   PRX_PROOT_SKIP=L  Colon-separated guest paths/names excluded from proot fallback
+  PRX_SVCPATCH=L    Colon-separated guest paths/names whose own raw svc calls are patched
+                    so the shim translates them (native, no proot; wins over PRX_PROOT_FORCE)
+  PRX_SVCPATCH_PRESET=0|1
+                    1 = merge built-in svcpatch preset and svcpatch.conf (default 1)
+  PRX_SVCPATCH_DEBUG=1
+                    Print svcpatch scan statistics and the trap log to stderr
   PRX_OPEN_AUTO=0|1 1 = auto-bind host prx-open socket dir when present (default 1)
   GLIBC_TUNABLES    Passed to the guest (default: glibc.pthread.rseq=0)
   PEMU_JIT=0        Disable the pemu JIT (pass into the guest with -e PEMU_JIT=0)
@@ -1176,6 +1182,49 @@ if [ "$proot_escape" = 1 ] && [ "${PRX_PROOT_ESCAPE:-1}" != 0 ]; then proot_envs
 [ -n "$proot_flags" ] && proot_envs+=(PRX_PROOT_FLAGS="$proot_flags")
 [ -n "${PRX_PROOT_SKIP:-}" ] && proot_envs+=(PRX_PROOT_SKIP="$PRX_PROOT_SKIP")
 fi
+# PRX_SVCPATCH: dynamic programs whose raw svc sites the shim patches. It runs natively (no proot),
+# so it applies with or without proot fallback. Merged like PRX_PROOT_FORCE; -e PRX_SVCPATCH= clears it.
+# Not passed to QEMU sessions (the patch is for aarch64 svc instructions of the native shim).
+local -a svc_envs=()
+if [ -z "$QEMU" ]; then
+local svc_list="" svc_given=0 svc_val="" svcenv
+local -a svc_kept=()
+for svcenv in ${extra_envs[@]+"${extra_envs[@]}"}; do
+case "$svcenv" in
+PRX_SVCPATCH=*) svc_given=1; svc_val="${svcenv#PRX_SVCPATCH=}" ;;
+*) svc_kept+=("$svcenv") ;;
+esac
+done
+extra_envs=(${svc_kept[@]+"${svc_kept[@]}"})
+if [ "$svc_given" = 1 ] && [ -z "$svc_val" ]; then
+# -e PRX_SVCPATCH= : explicit clear for this session (no preset, no svcpatch.conf, no inherited value)
+svc_envs+=(PRX_SVCPATCH=)
+else
+if [ "${PRX_SVCPATCH_PRESET:-1}" != 0 ]; then
+svc_list="$(prx_colon_add "$svc_list" "bun:uv:uvx:ruff:mise")"
+fi
+local sconf="${XDG_CONFIG_HOME:-$HOME/.config}/prx/svcpatch.conf"
+if [ -r "$sconf" ]; then
+local sline
+while IFS= read -r sline || [ -n "$sline" ]; do
+sline="${sline%%$'\r'}"
+sline="${sline%%#*}"
+sline="${sline#"${sline%%[![:space:]]*}"}"
+sline="${sline%"${sline##*[![:space:]]}"}"
+[ -n "$sline" ] || continue
+svc_list="$(prx_colon_add "$svc_list" "$sline")"
+done < "$sconf"
+fi
+if [ -n "${PRX_SVCPATCH:-}" ]; then
+svc_list="$(prx_colon_add "$svc_list" "$PRX_SVCPATCH")"
+fi
+if [ "$svc_given" = 1 ]; then
+svc_list="$(prx_colon_add "$svc_list" "$svc_val")"
+fi
+[ -n "$svc_list" ] && svc_envs+=(PRX_SVCPATCH="$svc_list")
+fi
+[ -n "${PRX_SVCPATCH_DEBUG:-}" ] && svc_envs+=(PRX_SVCPATCH_DEBUG="$PRX_SVCPATCH_DEBUG")
+fi
 local rfd="" wfd="" watcher=""
 if [ "${PRX_KEEP:-0}" != 1 ]; then
 local rwfd="" fifo="" d
@@ -1240,6 +1289,7 @@ ${ldenv[@]+"${ldenv[@]}"}
 ${term_envs[@]+"${term_envs[@]}"}
 ${tz_envs[@]+"${tz_envs[@]}"}
 ${proot_envs[@]+"${proot_envs[@]}"}
+${svc_envs[@]+"${svc_envs[@]}"}
 ${extra_envs[@]+"${extra_envs[@]}"}
 ${runner[@]+"${runner[@]}"} "$LD" --library-path "$LP" ${argv0opt[@]+"${argv0opt[@]}"} "${prog[@]}"
 )

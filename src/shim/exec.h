@@ -29,7 +29,7 @@ static int is_esc(const char*e) {
     return strncmp(e, "PRX_ESC_", 8) == 0;
 }
 static int is_ours(const char*e) {
-    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_TRACE") || envmatch(e, "PRX_SESSION") || envmatch(e, "PRX_PROOT") || envmatch(e, "PRX_PROOT_TMP") || envmatch(e, "PRX_PROOT_FORCE") || envmatch(e, "PRX_PROOT_SKIP") || envmatch(e, "PRX_PROOT_FLAGS") || envmatch(e, "PRX_PROOT_NODEREF") || envmatch(e, "PRX_PROOT_ESCAPE") || is_esc(e);
+    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_TRACE") || envmatch(e, "PRX_SESSION") || envmatch(e, "PRX_PROOT") || envmatch(e, "PRX_PROOT_TMP") || envmatch(e, "PRX_PROOT_FORCE") || envmatch(e, "PRX_PROOT_SKIP") || envmatch(e, "PRX_PROOT_FLAGS") || envmatch(e, "PRX_PROOT_NODEREF") || envmatch(e, "PRX_PROOT_ESCAPE") || envmatch(e, "PRX_SVCPATCH") || envmatch(e, "PRX_SVCPATCH_DEBUG") || is_esc(e);
 }
 #if defined(__i386__)
 /* ELF32 (the only class an i386 guest can run) */
@@ -215,6 +215,7 @@ static int eff_escape(char*const envp[]) {
     const char*v = env_get(envp, "PRX_PROOT_ESCAPE");
     return v ? v[0] == '1' : g_proot_escape;
 }
+static int proot_list_match(const char*list, const char*gp, const char*h);
 static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_exe) {
     int n = 0;
     while (envp && envp[n]) n++;
@@ -264,6 +265,13 @@ static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_ex
             if (ef[0]) ne[k++] = acat(a, "PRX_PROOT_FORCE=", ef);
             if (es[0]) ne[k++] = acat(a, "PRX_PROOT_SKIP=", es);
             if (g_proot_flags[0]) ne[k++] = acat(a, "PRX_PROOT_FLAGS=", g_proot_flags);
+        }
+        if (SVC_OK) {
+            const char*sv = eff_str_val(envp, "PRX_SVCPATCH", g_svcpatch);
+            /* PRX_PROOT_SKIP wins over PRX_SVCPATCH: a skipped program is plain shim mode, never patched */
+            if (cur_exe && proot_list_match(eff_str_val(envp, "PRX_PROOT_SKIP", g_proot_skip), cur_exe, NULL)) sv = "";
+            if (sv[0]) ne[k++] = acat(a, "PRX_SVCPATCH=", sv);
+            if (g_svc_dbg) ne[k++] = acat(a, "PRX_SVCPATCH_DEBUG=", g_svc_dbg >= 2 ? "2" : "1");
         }
         int has = 0;
         for (int i = 0; i<n; i++) if (envmatch(envp[i], "GLIBC_TUNABLES")) has = 1;
@@ -872,6 +880,7 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
     const char*eff_proot = eff_proot_val(envp);
     const char*eff_force = eff_str_val(envp, "PRX_PROOT_FORCE", g_proot_force);
     const char*eff_skip = eff_str_val(envp, "PRX_PROOT_SKIP", g_proot_skip);
+    const char*eff_svc = eff_str_val(envp, "PRX_SVCPATCH", g_svcpatch);
     int proot_active = (eff_proot[0] && !g_qemu[0] && !proot_list_match(eff_skip, gp, NULL));
     for (int depth = 0; depth<6; depth++) {
         char*hb = am(a, PM);
@@ -1006,7 +1015,10 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
                 continue;
             }
         }
-        if (proot_active && (!have || is_go || proot_list_match(eff_force, gp, h))) {
+        /* PRX_SVCPATCH wins over PRX_PROOT_FORCE: a matching dynamic program is not traced; it goes through the
+           loader with the shim, which patches its svc sites in-process (svcpatch.h). Static targets are unchanged. */
+        int svp = SVC_OK && have && !g_qemu[0] && proot_list_match(eff_svc, gp, h);
+        if (proot_active && (!have || (!svp && (is_go || proot_list_match(eff_force, gp, h))))) {
             exec_cred_prepare(h);
             const char*guest_ldlp = extract_guest_ldlp(a, envp);
             /* only static targets escape: a dynamic one is here because it is forced or Go, and stays traced */
@@ -1646,3 +1658,5 @@ EXP int pclose(void*f) {
     if (!real) real = nextsym("pclose");
     return real(f);
 }
+/* svcpatch.h needs proot_list_match() and tr() from above; it is the last part of the exec module */
+#include "svcpatch.h"

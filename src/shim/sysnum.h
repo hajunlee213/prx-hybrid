@@ -58,6 +58,15 @@
 #define N_ioctl 29
 #define N_fcntl 25
 #define N_inotify_add_watch 27
+/* svcpatch.h: signal, clone and mprotect numbers (aarch64 only) */
+#define N_clock_gettime 113
+#define N_tgkill 131
+#define N_rt_sigaction 134
+#define N_rt_sigprocmask 135
+#define N_rt_sigreturn 139
+#define N_clone 220
+#define N_mprotect 226
+#define N_clone3 435
 #define OFF_UID 24
 #define OFF_NLINK 20
 #define OFF_INO 8
