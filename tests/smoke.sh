@@ -437,7 +437,7 @@ fi
 # to 'env -i' (bash -x). The loader of each rootfs is a file that cannot be executed, so the
 # launch fails at once and no guest code runs.
 SH_BIN="$(command -v sh)"
-PRESET='bun:uv:uvx:ruff:yazi:hx:helix:mise:zellij'
+PRESET='bun:uv:uvx:ruff:mise'
 mkdir -p "$T/mock" "$T/xdg/prx" "$T/tmpx" "$T/ptd"
 mkmock() {  # FILE LINE...: stand-in proot whose --help prints the given lines
   local f="$1"; shift

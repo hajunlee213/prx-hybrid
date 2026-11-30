@@ -1143,11 +1143,12 @@ if [ "$pforce_given" = 1 ] && [ -z "$pforce_val" ]; then
 proot_envs+=(PRX_PROOT_FORCE=)
 else
 if [ "${PRX_PROOT_PRESET:-1}" != 0 ]; then
-# dynamic builds that may issue inline svc calls the shim cannot see (Zig: bun; Rust/rustix linux_raw:
-# the rest). zig and zls were dropped on 2026-11-30: their official releases are static, so the static
-# check already sends them to proot. The remaining names are dynamic glibc in their official releases
-# but not yet tested on the shim; drop a name only after it works with PRX_PROOT_SKIP=<name>.
-proot_force="$(prx_colon_add "$proot_force" "bun:uv:uvx:ruff:yazi:hx:helix:mise:zellij")"
+# dynamic builds that issue inline svc calls the shim cannot see (Zig: bun; Rust/rustix linux_raw:
+# the rest). Tested 2026-11-30 with the official aarch64 releases and PRX_PROOT_SKIP=<name>: bun fails
+# to open guest absolute paths, and uv, ruff and mise fail to persist temp files (ENOENT). zig and zls
+# are static, so the static check already sends them to proot. yazi, hx/helix and zellij worked on the
+# shim and were dropped (zellij background sessions fail under proot).
+proot_force="$(prx_colon_add "$proot_force" "bun:uv:uvx:ruff:mise")"
 fi
 local pconf="${XDG_CONFIG_HOME:-$HOME/.config}/prx/proot-force.conf"
 if [ -r "$pconf" ]; then
