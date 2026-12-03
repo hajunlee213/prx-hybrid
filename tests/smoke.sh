@@ -524,6 +524,8 @@ w="$(PRX_SVCPATCH=hostsvc nlaunch pn "$T/mock/proot-plain" -e PRX_SVCPATCH=mytoo
 if [ "$(echo "$w" | grep -c '^PRX_SVCPATCH=')" = 1 ] && echo "$w" | grep -qxF 'PRX_SVCPATCH=mytool:bun'; then ok "-e PRX_SVCPATCH passes through raw, and no host list is merged in"; else fail "-e PRX_SVCPATCH passes through raw, and no host list is merged in ($w)"; fi
 w="$(PRX_SVCPATCH=hostsvc nlaunch pn "$T/mock/proot-plain")"
 if ! echo "$w" | grep -q '^PRX_SVCPATCH='; then ok "host PRX_SVCPATCH as a list is no longer passed"; else fail "host PRX_SVCPATCH as a list is no longer passed ($w)"; fi
+w="$(PRX_SVCPATCH=list nlaunch pn "$T/mock/proot-plain")"
+if [ "$(echo "$w" | grep -c '^PRX_SVCPATCH=')" = 1 ] && echo "$w" | grep -qxF 'PRX_SVCPATCH=list'; then ok "PRX_SVCPATCH=list is passed to the shim (no automatic detection)"; else fail "PRX_SVCPATCH=list is passed to the shim ($w)"; fi
 w="$(PRX_SVCPATCH_DEBUG=1 nlaunch pn "$T/mock/proot-plain")"
 if echo "$w" | grep -qxF 'PRX_SVCPATCH_DEBUG=1'; then ok "host PRX_SVCPATCH_DEBUG is passed to the guest"; else fail "host PRX_SVCPATCH_DEBUG is passed to the guest ($w)"; fi
 

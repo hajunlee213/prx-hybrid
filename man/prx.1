@@ -16,7 +16,8 @@ Only code the shim cannot see is sent to a fallback: statically linked programs
 and raw
 .B svc
 syscalls in a program's own code. The in-process fallback
-(svcpatch, for programs named in \fBPRX_RAWSYS\fR, aarch64 only) is preferred
+(svcpatch, aarch64 only: for programs named in \fBPRX_RAWSYS\fR, and for
+non-Go dynamic programs whose own code has a raw path syscall) is preferred
 over the out-of-process one
 (\fBproot\fR, with the escape when \fBproot-prx\fR is used). A dynamic program
 started under a fallback is handed back to the shim where the escape applies.
@@ -205,8 +206,12 @@ from the host environment, not from \fB\-e\fR.
 .TP
 .B PRX_SVCPATCH
 A switch, not a list. Set to 0 to turn svcpatch off: programs named in
-\fBPRX_RAWSYS\fR then go to \fBproot\fR with a full trace instead. Default 1.
-\fB\-e PRX_SVCPATCH=0\fR works too.
+\fBPRX_RAWSYS\fR then go to \fBproot\fR with a full trace instead. Set to
+\fBlist\fR to keep svcpatch for \fBPRX_RAWSYS\fR programs only. Default 1:
+the listed programs, plus any dynamic program that is not Go and whose own code
+has a raw \fBsvc #0\fR with a statically known path-syscall number (detected
+by the scan described in NOTES). \fB\-e PRX_SVCPATCH=0\fR and
+\fB\-e PRX_SVCPATCH=list\fR work too.
 .TP
 .B PRX_OPEN_AUTO
 Desktop integration (optional). Set to 0 to disable automatically binding the
@@ -287,8 +292,13 @@ fail. Either log in with the default fake root (\fBprx login\fR NAME, without
 outside
 the proot-run process.
 .PP
-The svcpatch (for programs named in \fBPRX_RAWSYS\fR) patches only the code of
-the main program. Raw
+The svcpatch (for programs named in \fBPRX_RAWSYS\fR, and for detected ones)
+patches only the code of the main program. Detection scans every dynamic
+program once: the first run of a large binary pays the scan (about 1 s for
+Chrome), later runs only read the cache entry (well under 1 ms). A site whose
+previous word is not an instruction that falls through to it (a branch, return,
+or a word outside the A64 instruction space) is left alone, since it is
+more likely data than code. Raw
 \fBsvc\fR instructions in shared libraries that are loaded later with
 \fBdlopen\fR are not translated; libc calls are translated by the shim as before.
 Only aarch64 native sessions use it (not QEMU sessions). A debugger or
@@ -296,7 +306,8 @@ Only aarch64 native sessions use it (not QEMU sessions). A debugger or
 own SIGTRAP handlers keep working, because the shim chains \fBsigaction\fR for
 SIGTRAP. The site scan runs once per binary and the result is cached under
 \fI$PRX_HOME/cache/svcpatch/\fR, keyed by device, inode, size, modification
-time and path, so a changed binary is scanned again. If the patch cannot be
+time and path, so a changed binary is scanned again. Programs that need no
+patch are cached too. If the patch cannot be
 applied (for example \fBmprotect\fR is refused), the program runs as with the
 plain shim and its raw path calls are not translated; \fBPRX_SVCPATCH_DEBUG=1\fR
 reports this.

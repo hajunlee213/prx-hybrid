@@ -13,9 +13,11 @@ static char g_proot_force[4096];
 static char g_proot_skip[4096];
 static char g_proot_flags[256];
 /* PRX_RAWSYS: colon list of programs whose raw svc sites are patched in-process (svcpatch.h); when svcpatch
-   is off or unavailable, a listed program goes to proot instead. PRX_SVCPATCH=0 sets g_svc_enabled to 0. */
+   is off or unavailable, a listed program goes to proot instead. PRX_SVCPATCH=0 sets g_svc_enabled to 0.
+   PRX_SVCPATCH=list sets g_svc_auto to 0: only listed programs are patched, no automatic detection. */
 static char g_rawsys[4096];
 static int g_svc_enabled = 1;
+static int g_svc_auto = 1;
 /* 1 when the proot in use is Termux's (accepts the '!' no-dereference suffix on -b binds) */
 static int g_proot_noderef;
 /* 1 when the proot in use takes --prx-escape (dynamic programs started under it go back to the shim) */

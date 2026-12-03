@@ -10,12 +10,13 @@ Current version: **1.0.1** (see [Changelog](#changelog)).
 
 The shim and the patched loader are the default path for every program. Only code the shim cannot see goes to a fallback: static ELF files, and raw syscalls in a program's own code. A dynamic program started under a fallback is handed back to the shim. The in-process fallback (svcpatch) is preferred over the out-of-process one (proot, with the escape).
 
-Today, programs with raw syscalls are selected by name (`PRX_RAWSYS`, `PRX_PROOT_FORCE`), not detected from the binary. The table shows which path each kind of target takes.
+On aarch64, raw syscalls are also detected from the binary: when a dynamic program's own code has a raw `svc #0` whose number is a path syscall, svcpatch turns on for it without any list (the first run scans the binary; the result is cached per binary). Go programs are not detected this way; they stay under proot. The name lists (`PRX_RAWSYS`, `PRX_PROOT_FORCE`, `PRX_PROOT_SKIP`) remain for what detection misses and for overrides. The table shows which path each kind of target takes.
 
 | Target | How it is detected | Path | Children |
 | --- | --- | --- | --- |
 | Dynamic glibc ELF | `PT_INTERP` present | patched loader + shim (default) | stay in the shim |
 | Dynamic ELF named in `PRX_RAWSYS`, aarch64 | name match | shim, with its raw `svc #0` sites patched to in-process traps (svcpatch) | stay in the shim |
+| Dynamic non-Go ELF with a raw path syscall in its own code, aarch64 | `svc #0` with a known path-syscall number found by the scan (`PRX_SVCPATCH` not `0` or `list`) | shim + svcpatch, as above | stay in the shim |
 | Dynamic ELF named in `PRX_RAWSYS`, svcpatch unavailable (`PRX_SVCPATCH=0` or not aarch64) | name match; proot enabled (otherwise the default path) | proot, fully traced | stay traced |
 | Dynamic Go ELF | Go runtime detected; proot enabled | proot, fully traced | stay traced (no escape) |
 | Dynamic ELF named in `PRX_PROOT_FORCE` | name match; proot enabled | proot, fully traced | stay traced |
@@ -119,7 +120,7 @@ Always pass `--sha256`; without it the archive's integrity is not verified. See 
 | `PRX_PROOT_FORCE` | Colon list of guest paths or names that always run under proot (full trace). Your list only: no preset and no conf file. Use it for a program that svcpatch handles badly. |
 | `PRX_RAWSYS` | Colon list of guest paths or names of programs that make raw syscalls. One list, merged from the built-in preset `bun:uv:uvx:ruff:mise`, `${XDG_CONFIG_HOME:-~/.config}/prx/rawsys.conf` (one name or path per line, `#` starts a comment), the inherited value and `-e PRX_RAWSYS=...`. `-e PRX_RAWSYS=` (empty) clears the list for that session. On aarch64 these run with svcpatch; otherwise under proot, fully traced, when proot is available. |
 | `PRX_RAWSYS_PRESET` | `0` leaves out the built-in `PRX_RAWSYS` preset. Default `1`. |
-| `PRX_SVCPATCH` | A switch, not a list. `0` turns svcpatch off, so `PRX_RAWSYS` programs go to proot instead. Default `1`. |
+| `PRX_SVCPATCH` | A switch, not a list. `0` turns svcpatch off, so `PRX_RAWSYS` programs go to proot instead. `list` keeps svcpatch for `PRX_RAWSYS` programs only (no detection from the binary). Default `1`: the list plus detection. |
 | `PRX_NO_ARGV0` | `1` never passes `--argv0` to the loader (auto-detected for glibc < 2.33). |
 | `PRX_KEEP` | `1` leaves guest processes running after `prx login` exits. |
 | `PEMU_JIT` | `0` disables the pemu JIT (pass with `-e PEMU_JIT=0`). |
@@ -195,6 +196,7 @@ If a prx-open daemon socket exists, `prx login` binds its directory into the gue
 - **Added:** proot escape: with a proot that takes `--prx-escape` (`proot-prx`), dynamic programs started under the proot fallback run natively again; `PRX_PROOT_ESCAPE=0` disables it. `PRX_PROOT` auto-detection tries `proot-prx` before `proot`.
 - **Added:** proot escape handshake: prx asks `proot --prx-escape-version` and turns the escape on only for contract `1`. A mismatch or a missing answer turns it off with a warning; a proot without `--prx-escape` (upstream or Termux proot) gets a "not proot-prx" warning. `PRX_PROOT_ESCAPE=0` skips the query and the warnings.
 - **Added:** svcpatch: on aarch64, dynamic programs named in `PRX_RAWSYS` (preset `bun`, `uv`, `uvx`, `ruff`, `mise`, plus `rawsys.conf`) have their raw `svc #0` sites patched to traps that the shim handles in-process, instead of running under proot. Measured about 1.5–2.8× faster than proot. `PRX_SVCPATCH_DEBUG=1` prints diagnostics.
+- **Added:** svcpatch detects raw path syscalls on aarch64: a dynamic non-Go program with a raw `svc #0` for a path syscall in its own code gets svcpatch without being listed. The scan result is cached per binary (cache format v2; old cache files are rescanned), including programs that need nothing. `PRX_SVCPATCH=list` restores list-only behaviour.
 - **Changed:** the raw-syscall program lists were renamed and reduced. `PRX_SVCPATCH` as a list is now `PRX_RAWSYS`; `PRX_SVCPATCH` is an on/off switch (`0` sends `PRX_RAWSYS` programs to proot); `PRX_SVCPATCH_PRESET` is now `PRX_RAWSYS_PRESET`; `svcpatch.conf` is now `rawsys.conf`; `PRX_PROOT_FORCE` has no preset and no `proot-force.conf`; `PRX_PROOT_PRESET` is removed; the precedence is now `PRX_PROOT_SKIP` > `PRX_PROOT_FORCE` > `PRX_RAWSYS`. No compatibility aliases: the old names have no effect.
 
 ### 1.0.1

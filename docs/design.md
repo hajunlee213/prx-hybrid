@@ -173,12 +173,14 @@ The commit message puts svcpatch at 1.5-2.8 times faster than proot. In the prot
 - A child started from a memfd, or through `fexecve` or `execveat` on a file descriptor, does not get `PRX_SELF_EXE`. `exec_fd()` has no routing at all, so those exec paths are not covered.
 - A debugger sees the `brk` trap. Coexistence with debuggers was not designed.
 - Signal stack handling for the trap handler (`sigaltstack`) is not settled.
-- Data words that look like `svc` inside an executable section would be patched. A disassembly check against this false-positive case is planned but not done.
+- Data words that look like `svc` inside an executable section would be patched. A survey of the 799 dynamic executables in the rootfs (W4 3.1) found none among 1998 candidates. Instead of a disassembly check, a site is skipped when the word before it does not fall through to it (branch, return, `brk`, or reserved A64 space); that filters the start of a literal pool, not data in the middle of one.
 - If restoring the original instruction fails, the process exits with status 134.
 - aarch64 only. x86_64 is not planned.
-- Go programs have not been tested with svcpatch.
+- Go programs crash under svcpatch (W4 experiment 1: the handler runs on goroutine stacks and is masked inside Go's signal handlers). Dynamic Go stays under proot, and automatic detection skips Go.
 
 ## 7. Current routing and principles
+
+**Automatic svcpatch (W4 experiment 2).** The parent still routes an unlisted dynamic program to the shim. The child's constructor decides. It scans the main program once (the result is cached per binary in cache format v2, which also records the count of path-syscall sites and a Go flag), and patches when there is at least one site whose number is statically known to be a path syscall and the program is not Go. Programs whose only sites are `rt_sigaction`/`rt_sigprocmask` or have unknown numbers (Chrome, Electron, crashpad) are left alone. On a cache hit, a plain program pays about 0.25 ms per exec (path translation and `stat` about 115 µs, cache read about 140 µs), which is within the noise of a 7.5 ms exec end to end. The first scan of a large binary costs about 1.2 s (Chrome). `PRX_SVCPATCH=list` restores list-only behaviour.
 
 Routing after the identity cleanup (W2). Priority: `PRX_PROOT_SKIP` > `PRX_PROOT_FORCE` > `PRX_RAWSYS`. Before W2 the order was `PRX_PROOT_SKIP` > `PRX_SVCPATCH` > `PRX_PROOT_FORCE`, with `PRX_SVCPATCH` as a list.
 
@@ -186,6 +188,7 @@ Routing after the identity cleanup (W2). Priority: `PRX_PROOT_SKIP` > `PRX_PROOT
 |---|---|---|---|
 | Dynamic glibc ELF | `PT_INTERP` present | Patched loader + shim (default) | Stay in the shim |
 | Dynamic ELF named in `PRX_RAWSYS`, aarch64 | Name match | Shim + svcpatch | Stay in the shim |
+| Dynamic non-Go ELF with a raw path syscall in its own code, aarch64 | Site scan in the child (`svc_setup`), cached; not with `PRX_SVCPATCH=list` | Shim + svcpatch | Stay in the shim |
 | Dynamic ELF named in `PRX_RAWSYS`, svcpatch unavailable (`PRX_SVCPATCH=0` or not aarch64) | Name match | proot, full trace, if proot is available | Stay traced |
 | Dynamic Go ELF | `is_go_elf()` | proot, full trace (no escape) | Stay traced |
 | Dynamic ELF named in `PRX_PROOT_FORCE` | Name match | proot, full trace | Stay traced |

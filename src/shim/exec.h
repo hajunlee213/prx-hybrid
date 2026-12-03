@@ -117,6 +117,7 @@ static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_ex
             /* passed whenever set, also without svcpatch: a child on a non-aarch64 build still demotes RAWSYS programs to proot */
             if (rs[0]) ne[k++] = acat(a, "PRX_RAWSYS=", rs);
             if (!eff_svc_on(envp)) ne[k++] = acat(a, "PRX_SVCPATCH=", "0");
+            else if (!eff_svc_auto(envp)) ne[k++] = acat(a, "PRX_SVCPATCH=", "list");
             if (g_proot_flags[0]) ne[k++] = acat(a, "PRX_PROOT_FLAGS=", g_proot_flags);
         }
         if (SVC_OK && g_svc_dbg) ne[k++] = acat(a, "PRX_SVCPATCH_DEBUG=", g_svc_dbg >= 2 ? "2" : "1");

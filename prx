@@ -75,7 +75,9 @@ Environment:
                     natively via svcpatch when it is on, else traced under proot
   PRX_RAWSYS_PRESET=0|1
                     0 = leave out the built-in PRX_RAWSYS preset (default 1)
-  PRX_SVCPATCH=0|1  0 = svcpatch off: PRX_RAWSYS tools go to proot instead (default 1)
+  PRX_SVCPATCH=0|list|1
+                    0 = svcpatch off: PRX_RAWSYS tools go to proot instead; list = only PRX_RAWSYS
+                    programs, no automatic detection; default 1 (list + automatic)
   PRX_PROOT_FORCE=L Colon-separated guest paths/names run under proot (full trace).
                     Your list only: no preset and no conf file
   PRX_PROOT_SKIP=L  Colon-separated guest paths/names excluded from proot fallback
@@ -1219,9 +1221,11 @@ fi
 # PRX_PROOT_SKIP also keeps a program out of svcpatch, so it is passed with or without proot
 [ -n "${PRX_PROOT_SKIP:-}" ] && proot_envs+=(PRX_PROOT_SKIP="$PRX_PROOT_SKIP")
 # PRX_SVCPATCH is a switch, not a list: 0 turns svcpatch off (the PRX_RAWSYS tools then go to proot).
+# list keeps svcpatch to the PRX_RAWSYS programs (no automatic detection in the child).
 # It is not intercepted, so -e PRX_SVCPATCH=... passes through as typed and, being later, wins.
 local -a svc_envs=()
-if [ "${PRX_SVCPATCH:-}" = 0 ]; then svc_envs+=(PRX_SVCPATCH=0); fi
+if [ "${PRX_SVCPATCH:-}" = 0 ]; then svc_envs+=(PRX_SVCPATCH=0)
+elif [ "${PRX_SVCPATCH:-}" = list ]; then svc_envs+=(PRX_SVCPATCH=list); fi
 [ -n "${PRX_SVCPATCH_DEBUG:-}" ] && svc_envs+=(PRX_SVCPATCH_DEBUG="$PRX_SVCPATCH_DEBUG")
 local rfd="" wfd="" watcher=""
 if [ "${PRX_KEEP:-0}" != 1 ]; then

@@ -5,6 +5,7 @@
 # Skips when one of them is missing. tests/svcpatch_t.c is built against the rootfs's libc.so.6, because
 # a rootfs has no crt files or libc.so linker script.
 # PRX_TEST_SVCPATCH_BIN=DIR also runs the real-tool cases; DIR holds aarch64 glibc ruff, bun and mise.
+# Automatic detection (PRX_SVCPATCH unset = list + auto): cases 2-4 use a program that is not in PRX_RAWSYS.
 # The baseline with -e PRX_SVCPATCH=0 -e PRX_PROOT=0 (the tool still listed in PRX_RAWSYS, svcpatch off,
 # proot off) is expected to fail the raw path cases: without the patch those svc calls are not translated.
 set -u
@@ -73,6 +74,29 @@ for c in getppid-raw sigtrap-app raw-clone; do
   if printf '%s\n' "$out" | grep -qx "PASS $c"; then ok "without svcpatch: control $c still passes"; else bad "without svcpatch: control $c"; printf '%s\n' "$out" | sed 's/^/       /'; fi
 done
 
+# 2a. automatic detection: svcpatch_t is not in PRX_RAWSYS (preset off, list empty); its path sites are patched
+run_nopreset() { env PRX_RAWSYS_PRESET=0 timeout 180 "$PRX" login "$NAME" "$@" 2>&1; }
+out="$(run_nopreset -e PRX_RAWSYS= -e PRX_SVCPATCH_DEBUG=1 -- "$guest/svcpatch_t" "$guest")"; rc=$?
+case "$out" in
+  *"SUMMARY pass=$NCASES fail=0"*) [ "$rc" = 0 ] && ok "auto: unlisted svcpatch_t passes all $NCASES raw svc cases" || bad "auto: summary ok but exit $rc" ;;
+  *) bad "auto: unlisted svcpatch_t (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/       /' ;;
+esac
+if printf '%s\n' "$out" | grep -q 'svcpatch: main=.* mode=auto '; then ok "auto: svcpatch line says mode=auto"; else bad "auto: no mode=auto svcpatch line"; printf '%s\n' "$out" | sed 's/^/       /'; fi
+
+# 2b. the same program with PRX_SVCPATCH=list: no automatic detection, so it is not patched
+out="$(run_nopreset -e PRX_RAWSYS= -e PRX_SVCPATCH=list -e PRX_SVCPATCH_DEBUG=1 -- "$guest/svcpatch_t" "$guest")"
+if printf '%s\n' "$out" | grep -q 'svcpatch: main='; then bad "list: unlisted svcpatch_t was patched"; printf '%s\n' "$out" | sed 's/^/       /'
+elif printf '%s\n' "$out" | grep -q "^FAIL openat-abs "; then ok "list: unlisted svcpatch_t is not patched (no svcpatch line, raw path case fails)"
+else bad "list: expected the raw path case to fail without a patch"; printf '%s\n' "$out" | sed 's/^/       /'; fi
+
+# 2c. a plain glibc program: not patched, and its site scan is cached (second run is a cache hit)
+out1="$(run -e PRX_SVCPATCH_DEBUG=2 -- /bin/true)"
+out2="$(run -e PRX_SVCPATCH_DEBUG=2 -- /bin/true)"
+if printf '%s\n%s\n' "$out1" "$out2" | grep -q 'svcpatch: main='; then bad "plain: /bin/true was patched"; printf '%s\n' "$out1" "$out2" | sed 's/^/       /'
+elif printf '%s\n' "$out1" | grep -q 'svcpatch: auto skip '; then ok "plain: /bin/true is not patched (auto skip)"
+else bad "plain: no auto skip line for /bin/true"; printf '%s\n' "$out1" | sed 's/^/       /'; fi
+if printf '%s\n' "$out2" | grep -q 'svcpatch: auto skip .* cache=hit'; then ok "plain: second run hits the site cache"; else bad "plain: second run is not a cache hit"; printf '%s\n' "$out2" | sed 's/^/       /'; fi
+
 # 3. real tools (optional): the same translation is needed for the tools themselves
 real_tools() {
   local tb="$1" bind out rc
@@ -92,6 +116,9 @@ real_tools() {
 
   out="$(run -b "$bind" -- /opt/svc-tools/mise --version)"; rc=$?
   if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -qE '[0-9]+\.[0-9]+'; then ok "real tool: mise --version"; else bad "mise --version (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/       /'; fi
+
+  out="$(run_nopreset -b "$bind" -e PRX_RAWSYS= -e PRX_SVCPATCH_DEBUG=1 -- /opt/svc-tools/ruff check "$guest/clean.py")"; rc=$?
+  if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q 'All checks passed' && printf '%s\n' "$out" | grep -q 'svcpatch: main=.* mode=auto '; then ok "real tool: ruff not in PRX_RAWSYS is patched automatically (mode=auto)"; else bad "ruff automatic (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/       /'; fi
 }
 if [ -z "${PRX_TEST_SVCPATCH_BIN:-}" ]; then
   echo "skip - real tools (set PRX_TEST_SVCPATCH_BIN=DIR holding ruff, bun and mise)"

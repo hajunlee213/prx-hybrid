@@ -5,7 +5,9 @@
  * the libc wrappers that translate paths, so they see host paths. PRX_RAWSYS=<list> (matched like
  * PRX_PROOT_FORCE) makes prep_exec run a matching dynamic program through the loader with the shim instead
  * of proot, and the constructor below replaces its svc #0 sites with brk #0x5052. PRX_SVCPATCH=0 turns this
- * off; a listed program then goes to proot (exec.h, svc_wanted). The SIGTRAP handler then
+ * off; a listed program then goes to proot (exec.h, svc_wanted). PRX_SVCPATCH=list keeps it to the listed programs.
+ * By default (auto) an unlisted dynamic program that is not Go is patched too when its own text has a svc #0 whose
+ * number is a path syscall (svc_setup). The SIGTRAP handler then
  * emulates the trapped call: path syscalls go through the shim's syscall() translation, the rest run raw,
  * and pc moves past the site.
  *  - A site whose number is statically known (movz x8|w8,#imm in straight line, <= 8 words up) and outside
@@ -13,8 +15,10 @@
  *  - clone, clone3 and rt_sigreturn are never emulated: the site goes back to svc and is re-executed.
  *  - The app's own SIGTRAP disposition stays virtual (hooks in seccomp.h): it chains, it never replaces ours.
  *  - Site cache: $PRX_HOME/cache/svcpatch/<fnv1a of the host path>.svc, keyed by dev, ino, size, mtime and the
- *    path. PRX_HOME is two levels above PRX_SHIM (<home>/lib/libprx.so). Written to a temp name, then renamed.
- * PRX_SVCPATCH_DEBUG=1 prints a constructor summary and the counters at exit; =2 also logs each trap.
+ *    path (format v2, svc_cache_load). Also written for programs that are not patched. PRX_HOME is two levels above
+ *    PRX_SHIM (<home>/lib/libprx.so). Written to a temp name, then renamed.
+ * PRX_SVCPATCH_DEBUG=1 prints a constructor summary and the counters at exit; =2 also logs each trap and each
+ * automatic skip.
  * aarch64 guests only (SVC_OK in init.h): elsewhere the list is ignored. */
 
 #if defined(__aarch64__)
@@ -40,7 +44,7 @@
 #define SVC_PROT_X 4
 #define SVC_SC_PAGESIZE 30
 #define SVC_MAXR 64                  /* executable ranges */
-#define SVC_MAGIC 0x3143505653ull    /* "SVCP1" */
+#define SVC_MAGIC 0x3243505653ull    /* "SVCP2": cache format v2 */
 #define SVC_CACHE_MAX (1u << 26)
 
 struct svc_phdr { u32 type, flags; u64 off, vaddr, paddr, filesz, memsz, align; };
@@ -57,7 +61,7 @@ static const struct svc_phdr*g_svc_ph;
 static unsigned g_svc_phn;
 static u64 g_svc_pg = 4096;
 static u64 g_svc_app_h, g_svc_app_fl;    /* the app's SIGTRAP disposition, kept virtual */
-static u64 st_cand, st_skip, st_traps, st_shim, st_raw, st_revert, st_foreign, st_sigact, st_mask;
+static u64 st_cand, st_skip, st_guard, st_traps, st_shim, st_raw, st_revert, st_foreign, st_sigact, st_mask;
 
 static void svc_wstr(const char*s) {
     u64 n = 0;
@@ -199,17 +203,34 @@ static int svc_ranges(const char*h, struct svc_rng*r) {
     return n;
 }
 
-/* every svc #0 in the ranges that may be a path or sigmask call, ascending; NULL on allocation failure */
-static u64*svc_scan(const char*h, u64*nout) {
+/* 1-word guard (survey 3.1): the word before a candidate is an unconditional branch, br, ret or brk, or it is in the
+   A64 reserved/unallocated space (op0 = 0, 1 or 3; includes udf and zero). Then the candidate is more likely the start
+   of a literal pool than code. The survey found 0 such cases among 1998 real sites. */
+static int svc_guard_prev(u32 w) {
+    u32 op0 = (w >> 25) & 0xf;
+    return (w & 0xfc000000u) == 0x14000000u     /* b */
+        || (w & 0xfffffc1fu) == 0xd61f0000u     /* br */
+        || (w & 0xfffffc1fu) == 0xd65f0000u     /* ret */
+        || (w & 0xffe0001fu) == 0xd4200000u     /* brk */
+        || op0 == 0 || op0 == 1 || op0 == 3;    /* reserved / unallocated */
+}
+
+/* every svc #0 in the ranges that may be a path or sigmask call, ascending; NULL on allocation failure. *npout counts
+   the sites whose static number is a path call (svc_is_path): the automatic patch needs at least one. */
+static u64*svc_scan(const char*h, u64*nout, u64*npout) {
     struct svc_rng rng[SVC_MAXR];
     int nr = svc_ranges(h, rng);
-    u64 cap = 1024, n = 0;
+    u64 cap = 1024, n = 0, np = 0;
     u64*arr = malloc((size_t) cap*8);
     if (!arr) return NULL;
     for (int i = 0; i < nr; i++) {
         for (u64 p = rng[i].lo; p + 4 <= rng[i].hi; p += 4) {
             if (*(const u32*)p != SVC_SVC0) continue;
             st_cand++;
+            if (p > rng[i].lo && svc_guard_prev(*(const u32*)(p - 4))) {
+                st_guard++;
+                continue;
+            }
             long nrv = svc_static_nr(p, rng[i].lo);
             if (nrv >= 0 && !svc_in_set((u64) nrv)) {
                 st_skip++;
@@ -225,9 +246,11 @@ static u64*svc_scan(const char*h, u64*nout) {
                 cap *= 2;
             }
             arr[n++] = p;
+            if (nrv >= 0 && svc_is_path((u64) nrv)) np++;
         }
     }
     *nout = n;
+    *npout = np;
     return arr;
 }
 
@@ -386,8 +409,9 @@ static int svc_trap_signal(void*h, void**old) {
 static int svc_trap_mask(void) { return g_svc_on; }
 
 /* ---- site cache: $PRX_HOME/cache/svcpatch/<fnv1a(host path)>.svc ----
-   header (u64): magic, dev, ino, size, mtime s, mtime ns, sites, path length; then the path; then the sites
-   as offsets from the load bias. */
+   v2 header (u64): magic, dev, ino, size, mtime s, mtime ns, sites, path length, npath, flags (bit0 = Go); then the
+   path; then the sites as offsets from the load bias. npath: the sites whose static number is a path call. The cache
+   holds the scan of the program, whatever the mode, so it is written on every miss (also for programs not patched). */
 static u64 svc_fnv(const char*s) {
     u64 h = 0xcbf29ce484222325ull;
     while (*s) {
@@ -396,8 +420,8 @@ static u64 svc_fnv(const char*s) {
     }
     return h;
 }
-/* $PRX_HOME/cache/svcpatch/<hash>.svc for the host path h (creates the two directories); 0 when PRX_SHIM has no
-   home above it */
+/* $PRX_HOME/cache/svcpatch/<hash>.svc for the host path h; 0 when PRX_SHIM has no home above it. Creates nothing:
+   every dynamic program gets here, so svc_cache_save makes the directories, just before it writes. */
 static int svc_cache_file(const char*h, char*out) {
     const char*p = g_shim;
     long l1 = -1, l2 = -1;
@@ -408,34 +432,29 @@ static int svc_cache_file(const char*h, char*out) {
     if (l2 <= 0 || (size_t) l2 + 64 >= PM) return 0;
     hl = (size_t) l2;
     memcpy(out, p, hl);
-    out[hl] = 0;
-    memcpy(out+hl, "/cache", 7);
-    sc(N_mkdirat, AT_FDCWD, (long) out, 0700, 0, 0, 0);
-    memcpy(out+hl+6, "/svcpatch", 10);
-    sc(N_mkdirat, AT_FDCWD, (long) out, 0700, 0, 0, 0);
-    size_t d = hl + 15;
-    out[d++] = '/';
+    memcpy(out+hl, "/cache/svcpatch/", 16);
+    size_t d = hl + 16;
     for (int k = 0; k < 16; k++) out[d++] = hexd[(hv >> (60 - 4*k)) & 0xf];
     memcpy(out+d, ".svc", 5);
     return 1;
 }
 /* the sites recorded for this program, validated (offsets inside the executable PT_LOADs, svc words still there);
-   NULL when there is no usable file or it does not match the program */
-static u64*svc_cache_load(const char*file, const char*h, const u8*st, u64*nout) {
+   NULL when there is no usable file or it does not match the program. *npout and *flout are set on success. */
+static u64*svc_cache_load(const char*file, const char*h, const u8*st, u64*nout, u64*npout, u64*flout) {
     long fd = SC4(N_openat, AT_FDCWD, file, O_RDONLY|O_CLOEXEC, 0);
     u64 *arr = NULL;
     if (fd < 0) return NULL;
     long sz = sc(N_lseek, fd, 0, 2, 0, 0, 0);     /* SEEK_END */
     u8*b = NULL;
-    if (sz >= 64 && (u64) sz < SVC_CACHE_MAX && (b = malloc((size_t) sz)) && pread_(fd, b, sz, 0) == sz) {
-        u64 n = svc_rd64(b+48), plen = svc_rd64(b+56);
+    if (sz >= 80 && (u64) sz < SVC_CACHE_MAX && (b = malloc((size_t) sz)) && pread_(fd, b, sz, 0) == sz) {
+        u64 n = svc_rd64(b+48), plen = svc_rd64(b+56), np = svc_rd64(b+64);
         if (svc_rd64(b) == SVC_MAGIC && svc_rd64(b+8) == svc_rd64(st) && svc_rd64(b+16) == svc_rd64(st+8) &&
             svc_rd64(b+24) == svc_rd64(st+48) && svc_rd64(b+32) == svc_rd64(st+88) &&
             svc_rd64(b+40) == svc_rd64(st+96) && plen == strlen(h) && plen < PM && n < SVC_CACHE_MAX/8 &&
-            (u64) sz == 64 + plen + n*8 && memcmp(b+64, h, plen) == 0) {
+            np <= n && (u64) sz == 80 + plen + n*8 && memcmp(b+80, h, plen) == 0) {
             arr = malloc((size_t) (n ? n : 1)*8);
             for (u64 i = 0; arr && i < n; i++) {
-                u64 a = g_svc_base + svc_rd64(b+64+plen+8*i);
+                u64 a = g_svc_base + svc_rd64(b+80+plen+8*i);
                 if (!svc_site_ok(a)) {
                     free(arr);
                     arr = NULL;
@@ -443,22 +462,47 @@ static u64*svc_cache_load(const char*file, const char*h, const u8*st, u64*nout) 
                 }
                 arr[i] = a;
             }
-            if (arr) *nout = n;
+            if (arr) {
+                *nout = n;
+                *npout = np;
+                *flout = svc_rd64(b+72);
+            }
         }
     }
     free(b);
     sc(N_close, fd, 0, 0, 0, 0, 0);
     return arr;
 }
-/* atomic: written to <file>.<pid>, then renamed over <file> */
-static void svc_cache_save(const char*file, const char*h, const u8*st, const u64*addrs, u64 n) {
+static char*svc_last_slash(char*s) {
+    char*r = NULL;
+    for (; *s; s++) if (*s == '/') r = s;
+    return r;
+}
+/* creates <home>/cache and <home>/cache/svcpatch (EEXIST is ignored), then writes atomically: to <file>.<pid>, then
+   renamed over <file> */
+static void svc_cache_save(const char*file, const char*h, const u8*st, const u64*addrs, u64 n, u64 np, u64 flags) {
     u64 plen = strlen(h);
-    size_t total = (size_t) (64 + plen + n*8), off = 0;
+    size_t total = (size_t) (80 + plen + n*8), off = 0, fl = strlen(file);
     u8*b = malloc(total);
-    char tmp[PM+24];
-    if (!b || strlen(file) + 24 >= sizeof tmp) {
+    char tmp[PM+24], dir[PM];
+    if (!b || fl + 24 >= sizeof tmp || fl >= sizeof dir) {
         free(b);
         return;
+    }
+    memcpy(dir, file, fl+1);
+    {
+        char*a = svc_last_slash(dir);            /* before "/<hash>.svc" */
+        char*c = NULL;
+        if (a) {
+            *a = 0;
+            c = svc_last_slash(dir);             /* before "/svcpatch" */
+        }
+        if (c) {
+            *c = 0;
+            sc(N_mkdirat, AT_FDCWD, (long) dir, 0700, 0, 0, 0);
+            *c = '/';
+            sc(N_mkdirat, AT_FDCWD, (long) dir, 0700, 0, 0, 0);
+        }
     }
     svc_wr64(b, SVC_MAGIC);
     svc_wr64(b+8, svc_rd64(st));
@@ -468,11 +512,13 @@ static void svc_cache_save(const char*file, const char*h, const u8*st, const u64
     svc_wr64(b+40, svc_rd64(st+96));
     svc_wr64(b+48, n);
     svc_wr64(b+56, plen);
-    memcpy(b+64, h, plen);
-    for (u64 i = 0; i < n; i++) svc_wr64(b+64+plen+8*i, addrs[i] - g_svc_base);
+    svc_wr64(b+64, np);
+    svc_wr64(b+72, flags);
+    memcpy(b+80, h, plen);
+    for (u64 i = 0; i < n; i++) svc_wr64(b+80+plen+8*i, addrs[i] - g_svc_base);
     {
         /* temp name: <file>.<pid>, so concurrent writers never share one */
-        size_t fl = strlen(file), pl = 0;
+        size_t pl = 0;
         u64 v = (u64) sc(N_getpid, 0, 0, 0, 0, 0, 0);
         char rev[24];
         memcpy(tmp, file, fl);
@@ -508,20 +554,30 @@ static int svc_main_cb(void*info, unsigned long sz, void*data) {
     return 1;
 }
 
-/* constructor step (init.h): the main program passes svc_wanted (the predicate prep_exec uses, exec.h), so patch its
-   svc sites and install the handler. */
+/* constructor step (init.h). listed: PRX_RAWSYS names this program (the predicate prep_exec uses). auto (PRX_SVCPATCH
+   not list): an unlisted dynamic program that is not Go is patched too when its own text has a svc #0 whose number is a
+   path syscall. SKIP and FORCE win over both. */
 static void svc_setup(void) {
     char hb[PM], file[PM], st[256];
     const char*h;
-    u64*addrs = NULL, n = 0, t0 = 0;
+    u64*addrs = NULL, n = 0, t0 = 0, npath = 0, flags = 0;
     long sc_pg, done = 0;
-    int hit = 0, cache = 0;
-    if (!g_rawsys[0] || !g_rl || !g_self_exe[0]) return;
-    /* cheap name check first, so programs outside the list pay nothing; then recheck with the host path,
-       so a SKIP or FORCE entry that only matches the real path wins here as it does in prep_exec */
-    if (!svc_wanted(g_proot_skip, g_proot_force, g_rawsys, g_svc_enabled, 1, g_self_exe, NULL)) return;
+    int hit = 0, cache = 0, listed, go;
+    /* under QEMU the program is not native (svc_wanted refuses it too) */
+    if (!g_rl || !g_self_exe[0] || !g_svc_enabled || g_qemu[0]) return;
+    /* cheap name check first, so programs outside the list pay nothing (no scan unless auto is on) */
+    listed = g_rawsys[0] && svc_wanted(g_proot_skip, g_proot_force, g_rawsys, g_svc_enabled, 1, g_self_exe, NULL);
+    if (!listed && !g_svc_auto) return;
+    if (!listed && (proot_list_match(g_proot_skip, g_self_exe, NULL) || proot_list_match(g_proot_force, g_self_exe, NULL)))
+        return;
     if (tr(AT_FDCWD, g_self_exe, hb, 1, &h) < 0 || SC4(N_newfstatat, AT_FDCWD, h, st, 0) != 0) return;
-    if (!svc_wanted(g_proot_skip, g_proot_force, g_rawsys, g_svc_enabled, 1, g_self_exe, h)) return;
+    /* recheck with the host path, so a SKIP or FORCE entry that only matches the real path wins here as it does in
+       prep_exec */
+    listed = g_rawsys[0] && svc_wanted(g_proot_skip, g_proot_force, g_rawsys, g_svc_enabled, 1, g_self_exe, h);
+    if (!listed) {
+        if (!g_svc_auto) return;
+        if (proot_list_match(g_proot_skip, g_self_exe, h) || proot_list_match(g_proot_force, g_self_exe, h)) return;
+    }
 #ifdef PRX_NO_SECCOMP
     /* the SIGTRAP hooks live in seccomp.h; without them the app's SIGTRAP would replace ours */
     return;
@@ -532,11 +588,36 @@ static void svc_setup(void) {
     sc_pg = sysconf(SVC_SC_PAGESIZE);
     if (sc_pg > 0) g_svc_pg = (u64) sc_pg;
     cache = svc_cache_file(h, file);
-    if (cache) addrs = svc_cache_load(file, h, (const u8*) st, &n);
+    if (cache) addrs = svc_cache_load(file, h, (const u8*) st, &n, &npath, &flags);
     if (addrs) hit = 1;
     else {
-        addrs = svc_scan(h, &n);
+        addrs = svc_scan(h, &n, &npath);
         if (!addrs) return;
+        /* Go: is_go_elf reads the notes and sections of the file; unreadable counts as Go (no automatic patch) */
+        {
+            u8 hd[64];
+            long fd = SC4(N_openat, AT_FDCWD, h, O_RDONLY|O_CLOEXEC, 0);
+            go = 1;
+            if (fd >= 0) {
+                if (pread_(fd, hd, 64, 0) == 64) go = is_go_elf((int) fd, hd, (const u8*) g_svc_ph, 56, g_svc_phn);
+                sc(N_close, fd, 0, 0, 0, 0, 0);
+            }
+        }
+        flags = go ? 1 : 0;
+        if (cache) svc_cache_save(file, h, (const u8*) st, addrs, n, npath, flags);
+    }
+    go = (int) (flags & 1);
+    if (!listed && !(g_svc_auto && npath > 0 && !go)) {
+        if (g_svc_dbg >= 2) {
+            svc_wstr("svcpatch: auto skip sites="); svc_wnum(n);
+            svc_wstr(" path="); svc_wnum(npath);
+            svc_wstr(" go="); svc_wnum((u64) go);
+            svc_wstr(" cache="); svc_wstr(hit ? "hit" : cache ? "miss" : "off");
+            svc_wstr(" ctor_us="); svc_wnum(svc_now_us() - t0);
+            svc_wstr("\n");
+        }
+        free(addrs);
+        return;
     }
     if (n) {
         struct svc_ksa ka;
@@ -554,7 +635,6 @@ static void svc_setup(void) {
             }
         }
     }
-    if (!hit && cache && done == (long) n) svc_cache_save(file, h, (const u8*) st, addrs, n);
     if (g_svc_dbg) {
         svc_wstr("svcpatch: main="); svc_whex(g_svc_base);
         svc_wstr(" sites="); svc_wnum(n);
@@ -563,6 +643,9 @@ static void svc_setup(void) {
         svc_wstr(" candidates="); svc_wnum(st_cand);
         svc_wstr(" skipped="); svc_wnum(st_skip);
         svc_wstr(" ctor_us="); svc_wnum(svc_now_us() - t0);
+        svc_wstr(" mode="); svc_wstr(listed ? "list" : "auto");
+        svc_wstr(" path="); svc_wnum(npath);
+        svc_wstr(" guard="); svc_wnum(st_guard);
         svc_wstr("\n");
     }
     free(addrs);

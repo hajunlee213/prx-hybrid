@@ -54,6 +54,7 @@ static void prx_do_init(char**envp) {
     g_proot_escape = 0;
     g_rawsys[0] = 0;
     g_svc_enabled = 1;
+    g_svc_auto = 1;
     g_svc_dbg = 0;
     for (char**e = envp; e && *e; e++) {
         const char*s = *e;
@@ -84,7 +85,12 @@ static void prx_do_init(char**envp) {
         else if (envmatch(s, "PRX_PROOT_NODEREF")) g_proot_noderef = (s[18] == '1');
         else if (envmatch(s, "PRX_PROOT_ESCAPE")) g_proot_escape = (s[17] == '1');
         else if (envmatch(s, "PRX_RAWSYS")) copyval(g_rawsys, sizeof g_rawsys, s+11);
-        else if (envmatch(s, "PRX_SVCPATCH")) g_svc_enabled = !(s[13] == '0' && s[14] == 0);
+        else if (envmatch(s, "PRX_SVCPATCH")) {
+            /* 0 = off; list = only PRX_RAWSYS programs; anything else = list + automatic detection */
+            const char*v = s+13;
+            g_svc_enabled = !(v[0] == '0' && v[1] == 0);
+            g_svc_auto = strcmp(v, "list") != 0;
+        }
         else if (envmatch(s, "PRX_SVCPATCH_DEBUG")) g_svc_dbg = (s[19] == '2') ? 2 : (s[19] == '1');
     }
     g_rl = strlen(g_root);

@@ -96,6 +96,30 @@ int main(int argc, char**argv) {
         for (int i = 0; ne && ne[i]; i++) if (envmatch(ne[i], "PRX_SVCPATCH")) bad |= 8388608;
         afree(&a);
     }
+    /* PRX_SVCPATCH=list: svcpatch stays on, automatic detection is off (the child gets PRX_SVCPATCH=list); 1 is list + auto */
+    {
+        char *list_env[] = {"PRX_ROOTFS=/r", "PRX_SHIM=/s.so", "PRX_SVCPATCH=list", NULL};
+        char *auto_env[] = {"PRX_ROOTFS=/r", "PRX_SHIM=/s.so", "PRX_SVCPATCH=1", NULL};
+        char *empty_env[] = {NULL};
+        struct ar a = {{0}, 0};
+        int f_list = 0, f_any = 0;
+        g_inited = 0;
+        prx_do_init(list_env);
+        if (!g_svc_enabled || g_svc_auto || eff_svc_auto(list_env)) bad |= 33554432;
+        char **ne = mkenv(&a, empty_env, 0, "/bin/sh");
+        for (int i = 0; ne && ne[i]; i++) if (strcmp(ne[i], "PRX_SVCPATCH=list") == 0) f_list = 1;
+        if (!f_list) bad |= 33554432;
+        afree(&a);
+        g_inited = 0;
+        prx_do_init(auto_env);
+        if (!g_svc_enabled || !g_svc_auto || !eff_svc_auto(auto_env)) bad |= 33554432;
+        ne = mkenv(&a, empty_env, 0, "/bin/sh");
+        for (int i = 0; ne && ne[i]; i++) if (envmatch(ne[i], "PRX_SVCPATCH")) f_any = 1;
+        if (f_any) bad |= 33554432;
+        afree(&a);
+        g_inited = 0;
+        prx_do_init(empty_env);
+    }
     /* svc_wanted: the one svcpatch predicate of prep_exec and svc_setup (SVC_OK limits the positive case to aarch64) */
     {
         if (svc_wanted("", "", "ruff:bun", 1, 1, "/usr/bin/ruff", NULL) != SVC_OK) bad |= 16777216;
@@ -124,6 +148,10 @@ int main(int argc, char**argv) {
         if (svc_static_nr((u64) &f_mov[1], (u64) &f_mov[0]) != -1) bad |= 524288;
         if (svc_static_nr((u64) &g_far[9], (u64) &g_far[0]) != -1) bad |= 1048576;
         if (!svc_in_set(N_openat) || !svc_in_set(N_rt_sigprocmask) || svc_in_set(N_read)) bad |= 2097152;
+        /* 1-word guard (scan): the word before a candidate is b, br, ret, brk or reserved space; ordinary code is not */
+        if (!svc_guard_prev(0x14000000u) || !svc_guard_prev(0xd65f03c0u) || !svc_guard_prev(0xd61f0200u) ||
+            !svc_guard_prev(0xd4200000u) || !svc_guard_prev(0x00000000u) || !svc_guard_prev(0x06000000u) ||
+            svc_guard_prev(0x91000400u) || svc_guard_prev(0xd503201fu)) bad |= 67108864;
     }
 #endif
 

@@ -4,7 +4,8 @@
 struct esc;
 static int esc_resolve(struct ar*a, struct esc*ex);
 /* The routes of one ELF, as prep_exec takes them. Each value is a row of the README "How it works" table:
-     EXEC_SHIM       dynamic glibc ELF: patched loader + shim (default); PRX_PROOT_SKIP'd dynamic programs too
+     EXEC_SHIM       dynamic glibc ELF: patched loader + shim (default); PRX_PROOT_SKIP'd dynamic programs too.
+                     An unlisted dynamic ELF stays here: the child decides whether to patch (svcpatch.h, auto)
      EXEC_SVCPATCH   dynamic ELF named in PRX_RAWSYS on aarch64: loader + shim, raw svc sites patched in the child
      EXEC_PROOT      fully traced by proot: PRX_RAWSYS without svcpatch, PRX_PROOT_FORCE, Go ELF, static ELF with upstream proot
      EXEC_PROOT_ESC  static ELF with proot-prx: proot with --prx-escape (its dynamic children return to the shim)
@@ -56,6 +57,12 @@ static int eff_svc_on(char*const envp[]) {
     const char*v = env_get(envp, "PRX_SVCPATCH");
     return v ? !(v[0] == '0' && v[1] == 0) : g_svc_enabled;
 }
+/* PRX_SVCPATCH=list turns automatic detection off (the child then patches PRX_RAWSYS programs only); the environment's
+   value wins, else the shim's */
+static int eff_svc_auto(char*const envp[]) {
+    const char*v = env_get(envp, "PRX_SVCPATCH");
+    return v ? strcmp(v, "list") != 0 : g_svc_auto;
+}
 static int proot_list_match_one(const char*list, const char*gp) {
     if (!list || !list[0] || !gp || !gp[0]) return 0;
     char gnorm[PM];
@@ -103,7 +110,8 @@ static int proot_list_match(const char*list, const char*gp, const char*h) {
     return 0;
 }
 /* svcpatch predicate, shared by prep_exec (parent) and svc_setup (child, svcpatch.h): this dynamic program runs
-   through the loader with the shim and its raw svc sites patched. SKIP and FORCE win over RAWSYS. */
+   through the loader with the shim and its raw svc sites patched. SKIP and FORCE win over RAWSYS. The parent uses
+   it for the listed programs only; the child also patches unlisted ones it finds by scanning (auto). */
 static int svc_wanted(const char*skip, const char*force, const char*rawsys, int svc_on, int have, const char*gp, const char*h) {
     return SVC_OK && have && !g_qemu[0] && svc_on && !proot_list_match(skip, gp, h) && !proot_list_match(force, gp, h) && proot_list_match(rawsys, gp, h);
 }
