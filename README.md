@@ -6,11 +6,39 @@ User-space container / path-translation engine (glibc rootfs, no root needed).
 
 Current version: **1.0.1** (see [Changelog](#changelog)).
 
+## How it works
+
+The shim and the patched loader are the default path for every program. Only code the shim cannot see goes to a fallback: static ELF files, and raw syscalls in a program's own code. A dynamic program started under a fallback is handed back to the shim. The in-process fallback (svcpatch) is preferred over the out-of-process one (proot, with the escape).
+
+Today, programs with raw syscalls are selected by name (`PRX_SVCPATCH`, `PRX_PROOT_FORCE`), not detected from the binary. The table shows which path each kind of target takes.
+
+| Target | How it is detected | Path | Children |
+| --- | --- | --- | --- |
+| Dynamic glibc ELF | `PT_INTERP` present | patched loader + shim (default) | stay in the shim |
+| Dynamic ELF named in `PRX_SVCPATCH` | name match; aarch64 only (ignored elsewhere) | shim, with its raw `svc #0` sites patched to in-process traps (svcpatch) | stay in the shim |
+| Dynamic Go ELF | Go runtime detected; proot enabled | proot, fully traced | stay traced (no escape) |
+| Dynamic ELF named in `PRX_PROOT_FORCE` | name match; proot enabled | proot, fully traced | stay traced |
+| Static ELF, `proot-prx` | no `PT_INTERP`; proot accepts `--prx-escape` | proot with the escape | dynamic children return to the shim |
+| Static ELF, upstream proot | no `PT_INTERP`; no escape | proot, fully traced | stay traced |
+| Static ELF, no proot | no `PT_INTERP`; `PRX_PROOT=0` or no proot found | runs on the host, no path translation | none |
+| Dynamic ELF with the Android linker as interpreter | `PT_INTERP` is `/system/bin/linker64` or `linker`; program in an identity bind | runs on the host | none (`PRX_PROOT_FORCE` overrides this) |
+| Named in `PRX_PROOT_SKIP` | name match | the rules above are ignored: dynamic programs use the shim only, static ones run on the host | none |
+| QEMU or pemu session | rootfs of another architecture, or `PRX_QEMU` set | run under qemu-user or pemu; proot and svcpatch off | none |
+
+When a name is in several lists, the precedence is `PRX_PROOT_SKIP` > `PRX_SVCPATCH` > `PRX_PROOT_FORCE`.
+
+A child started with an empty environment (`env -i`) keeps the session's proot and svcpatch settings unless it sets those variables itself, because unset values fall back to the session's values.
+
+For the design history, see [docs/design.md](docs/design.md).
+
 ## Requirements
 
 - Linux on x86_64 or aarch64 (including Termux on Android).
 - `bash` 4.3+, `coreutils`, `tar`, `findutils`, `sed`, `grep`.
 - `gcc` or `clang` (compiles the shim).
+- `proot-prx`: the supported fallback for static programs (see [proot fallback](#proot-fallback)). Build the [prx-escape fork of PRoot](https://github.com/hajunlee213/proot-fork) (branch `prx-escape`) and install the binary as `proot-prx` in `PATH`.
+  - Upstream `proot` also works, in a degraded mode: static programs and everything they start stay fully traced under ptrace, which is slower.
+  - Without any proot, static programs run on the host without path translation.
 - Optional:
   - `curl`: install from a URL.
   - `xz`, `zstd`, `bzip2`: extract rootfs archives in those formats.
@@ -126,6 +154,18 @@ A static or Go binary bypasses the shim (no libc to preload, or raw syscalls), s
 
 With `proot-prx`, a proot build that accepts `--prx-escape`, a dynamically linked program started under proot is handed back to the shim and runs natively. Only static and Go programs stay traced. The escape is on when proot's `--help` offers `--prx-escape`; `PRX_PROOT_ESCAPE=0` turns it off. Upstream and Termux proot keep the whole tree under ptrace.
 
+## Desktop integration (optional)
+
+If a prx-open daemon socket exists, `prx login` binds its directory into the guest at `/tmp/prx-open` and `/tmp/xdg/prx-open`, so guest programs can reach the host's open bridge. prx looks for the socket (a file named `socket`) in the first of these directories that has one:
+
+1. `$PRX_OPEN_SOCK_DIR`
+2. `$PREFIX/tmp/prx-open`
+3. `$TMPDIR/prx-open`
+
+- `PRX_OPEN_AUTO=0` disables the binding.
+- Set both variables in prx's own environment, not with `-e`: prx reads them before it starts the guest.
+- A `-b` bind of the same guest path takes precedence over the automatic one.
+
 ## Known limits
 
 - Not a security boundary: LD_PRELOAD + loader patching can be bypassed by static or raw-syscall binaries.
@@ -139,6 +179,7 @@ With `proot-prx`, a proot build that accepts `--prx-escape`, a dynamically linke
 ### Unreleased
 
 - **Added:** proot escape: with a proot that takes `--prx-escape` (`proot-prx`), dynamic programs started under the proot fallback run natively again; `PRX_PROOT_ESCAPE=0` disables it. `PRX_PROOT` auto-detection tries `proot-prx` before `proot`.
+- **Added:** svcpatch: on aarch64, dynamic programs listed in `PRX_SVCPATCH` (preset `bun`, `uv`, `uvx`, `ruff`, `mise`) have their raw `svc #0` sites patched to traps that the shim handles in-process, instead of running under proot. Measured about 1.5–2.8× faster than proot. `PRX_SVCPATCH_DEBUG=1` prints diagnostics.
 
 ### 1.0.1
 

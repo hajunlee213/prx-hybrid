@@ -12,6 +12,14 @@ root, namespaces or ptrace. Paths are translated by an
 .B LD_PRELOAD
 shim and the guest's dynamic loader and libc are patched at run time.
 .PP
+Only code the shim cannot see is sent to a fallback: statically linked programs
+and raw
+.B svc
+syscalls in a program's own code. The in-process fallback
+(\fBPRX_SVCPATCH\fR, aarch64 only) is preferred over the out-of-process one
+(\fBproot\fR, with the escape when \fBproot-prx\fR is used). A dynamic program
+started under a fallback is handed back to the shim where the escape applies.
+.PP
 .B prx
 is a convenience tool, not a security boundary: a program that issues raw
 syscalls or is statically linked can bypass the translation layer.
@@ -144,6 +152,11 @@ its full path as argv[0].
 Path to a \fBproot\fR binary used as automatic fallback for static or Go ELF
 binaries, or \fB0\fR to disable fallback (default: auto-detected from PATH,
 \fBproot-prx\fR first, then \fBproot\fR).
+\fBproot-prx\fR, the prx-escape fork of PRoot (source:
+https://github.com/hajunlee213/proot-fork, branch \fBprx-escape\fR), is the
+supported fallback. Upstream \fBproot\fR works in a degraded mode: static
+programs and everything they start stay fully traced, which is slower. Without
+any proot, static programs run on the host without path translation.
 .TP
 .B PRX_PROOT_ESCAPE
 Set to 0 to turn off the proot escape (default 1). The escape is used only when
@@ -219,10 +232,16 @@ including those run with \fB\-\-no\-proot\-fallback\fR; QEMU sessions do not
 get it.
 .TP
 .B PRX_OPEN_AUTO
-Set to 0 to disable automatically binding the host \fBprx-open\fR socket
-directory into \fI/tmp/prx-open\fR and \fI/tmp/xdg/prx-open\fR on \fBprx
-login\fR
-(default 1).
+Desktop integration (optional). Set to 0 to disable automatically binding the
+host \fBprx-open\fR socket directory into \fI/tmp/prx-open\fR and
+\fI/tmp/xdg/prx-open\fR on \fBprx login\fR (default 1). Set it in prx's own
+environment, not with \fB\-e\fR.
+.TP
+.B PRX_OPEN_SOCK_DIR
+Desktop integration (optional). Directory that holds the \fBprx-open\fR daemon
+socket (a file named \fIsocket\fR) for the automatic bind described under
+\fBPRX_OPEN_AUTO\fR. Checked first; then \fI$PREFIX/tmp/prx-open\fR and
+\fI$TMPDIR/prx-open\fR. Set it in prx's own environment, not with \fB\-e\fR.
 .SH EMULATOR
 .B pemu
 is a small, experimental user-mode emulator that can replace qemu-user:
