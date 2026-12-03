@@ -206,6 +206,9 @@ static int proc_fallback_open(const char*p, int fl) {
         {"/proc/sys/fs/inotify/max_user_watches", "8192\n"},
         {"/proc/sys/fs/inotify/max_user_instances", "128\n"},
         {"/proc/sys/fs/inotify/max_queued_events", "16384\n"},
+        /* no PCI devices: libpci's default error handler exit(1)s when it cannot open this, which kills Chrome's
+           GPU process (and so Chrome/Electron) as soon as libpci3 is installed in the rootfs */
+        {"/proc/bus/pci/devices", ""},
         {"/proc/vmstat",
          "nr_free_pages 100000\nnr_inactive_anon 20000\nnr_active_anon 30000\n"
          "nr_inactive_file 40000\nnr_active_file 50000\npgpgin 1000000\npgpgout 500000\n"
