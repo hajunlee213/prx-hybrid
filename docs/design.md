@@ -126,7 +126,7 @@ With the built prx, `find /usr/lib` took about 196 ms with escape on, against 19
 - If proot receives SIGKILL, its detached descendants are left running. `prx_reap` finds them through `PRX_SESSION`.
 - 32-bit targets are not escaped.
 - The fork has to be rebased when termux/proot changes, and upstream is in maintenance mode.
-- Without `proot-prx`, prx uses Termux proot and escape is off.
+- Auto-detection order: `proot-prx` in `PATH`, then `proot-prx` next to the prx script, then `proot`. Without `proot-prx`, prx uses Termux proot and escape is off.
 - Escape can be turned off per session with `PRX_PROOT_ESCAPE=0`.
 
 ## 6. Step 3: svcpatch (`bc4ed38`)

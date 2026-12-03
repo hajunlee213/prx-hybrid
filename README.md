@@ -114,7 +114,7 @@ Always pass `--sha256`; without it the archive's integrity is not verified. See 
 | `PRX_SHIM_CFLAGS` | Extra shim compiler flags; run `prx build` afterwards. |
 | `PRX_DNS` | Guest nameservers (IPv4/IPv6), separated by `,`, `;` or blanks. |
 | `PRX_QEMU` | Specific `qemu-user` binary; `PRX_QEMU=pemu` selects the built-in emulator. |
-| `PRX_PROOT` | proot binary for the static and Go fallback; `0` disables it. Default: `proot-prx` in `PATH`, else `proot`. |
+| `PRX_PROOT` | proot binary for the static and Go fallback; `0` disables it. Default: `proot-prx` in `PATH`, else `proot-prx` next to the prx script, else `proot`. |
 | `PRX_PROOT_ESCAPE` | `0` turns off the proot escape (see [proot fallback](#proot-fallback)). |
 | `PRX_PROOT_SKIP` | Colon list of guest paths or names excluded from the proot fallback and from svcpatch: they run on the plain shim. Checked first (see [How it works](#how-it-works)). |
 | `PRX_PROOT_FORCE` | Colon list of guest paths or names that always run under proot (full trace). Your list only: no preset and no conf file. Use it for a program that svcpatch handles badly. |

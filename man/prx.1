@@ -154,7 +154,7 @@ Set to 1 to print JIT block counts and interpreter fallbacks at exit
 .B PRX_PROOT
 Path to a \fBproot\fR binary used as automatic fallback for static or Go ELF
 binaries, or \fB0\fR to disable fallback (default: auto-detected from PATH,
-\fBproot-prx\fR first, then \fBproot\fR).
+\fBproot-prx\fR in PATH, then \fBproot-prx\fR next to the prx script, then \fBproot\fR).
 \fBproot-prx\fR, the prx-escape fork of PRoot (source:
 https://github.com/hajunlee213/proot-fork, branch \fBprx-escape\fR), is the
 supported fallback. Upstream \fBproot\fR works in a degraded mode: static
