@@ -816,6 +816,39 @@ if [ "$given" = 1 ]; then list="$(prx_colon_add "$list" "$val")"; fi
 if [ -n "$list" ]; then _out+=("$var=$list"); fi
 return 0
 }
+# Optional desktop integration: binds the prx-open daemon socket directory at /tmp/prx-open and
+# /tmp/xdg/prx-open in the guest. PRX_OPEN_AUTO=0 disables it (README "Desktop integration (optional)").
+# Called from cmd_login with no arguments: it reads and updates the caller's binds, nbinds and R (and uses rpath) via bash dynamic scoping.
+prx_open_binds() {
+if [ "${PRX_OPEN_AUTO:-1}" != 0 ]; then
+local open_cand open_dir="" open_bg open_entry
+for open_cand in "${PRX_OPEN_SOCK_DIR:-}" "${PREFIX:+$PREFIX/tmp/prx-open}" "${TMPDIR:+$TMPDIR/prx-open}"; do
+if [ -n "$open_cand" ] && [ -S "$open_cand/socket" ]; then
+open_dir="$(readlink -f "$open_cand" 2>/dev/null || echo "$open_cand")"
+break
+fi
+done
+if [ -n "$open_dir" ] && [ "${#open_dir}" -lt 1024 ]; then
+case "$open_dir" in
+*:*|*=*) ;;
+*)
+for open_bg in /tmp/prx-open /tmp/xdg/prx-open; do
+case ":$binds:" in *":$open_bg="*|*":$open_bg:"*) continue ;; esac
+[ "$nbinds" -lt 50 ] || break
+if [ "$open_bg" = "$open_dir" ]; then
+open_entry="$open_dir"
+else
+open_entry="$open_bg=$open_dir"
+fi
+[ $(( ${#binds} + ${#open_entry} + 1 )) -lt 16000 ] || break
+mkdir -p "$(rpath "$R" "$open_bg")" 2>/dev/null || true
+binds="${binds:+$binds:}$open_entry"
+nbinds=$((nbinds+1))
+done ;;
+esac
+fi
+fi
+}
 cmd_login() {
 [ $# -ge 1 ] || { usage; exit 1; }
 local name="$1"; shift
@@ -934,34 +967,7 @@ shift 2 ;;
 esac
 done
 case "$seccomp" in 0|1) ;; *) die "PRX_SECCOMP must be 0 or 1 (got: $seccomp)" ;; esac
-if [ "${PRX_OPEN_AUTO:-1}" != 0 ]; then
-local open_cand open_dir="" open_bg open_entry
-for open_cand in "${PRX_OPEN_SOCK_DIR:-}" "${PREFIX:+$PREFIX/tmp/prx-open}" "${TMPDIR:+$TMPDIR/prx-open}"; do
-if [ -n "$open_cand" ] && [ -S "$open_cand/socket" ]; then
-open_dir="$(readlink -f "$open_cand" 2>/dev/null || echo "$open_cand")"
-break
-fi
-done
-if [ -n "$open_dir" ] && [ "${#open_dir}" -lt 1024 ]; then
-case "$open_dir" in
-*:*|*=*) ;;
-*)
-for open_bg in /tmp/prx-open /tmp/xdg/prx-open; do
-case ":$binds:" in *":$open_bg="*|*":$open_bg:"*) continue ;; esac
-[ "$nbinds" -lt 50 ] || break
-if [ "$open_bg" = "$open_dir" ]; then
-open_entry="$open_dir"
-else
-open_entry="$open_bg=$open_dir"
-fi
-[ $(( ${#binds} + ${#open_entry} + 1 )) -lt 16000 ] || break
-mkdir -p "$(rpath "$R" "$open_bg")" 2>/dev/null || true
-binds="${binds:+$binds:}$open_entry"
-nbinds=$((nbinds+1))
-done ;;
-esac
-fi
-fi
+prx_open_binds
 local vuser="" vhome="/root"
 if [ "$fake" = 0 ]; then
 local huid hgid hu
