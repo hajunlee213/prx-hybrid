@@ -169,9 +169,9 @@ The commit message puts svcpatch at 1.5-2.8 times faster than proot. In the prot
 
 **Limits.**
 
-- Raw `svc` calls in code loaded later with `dlopen` are not patched.
-- A child started from a memfd, or through `fexecve` or `execveat` on a file descriptor, does not get `PRX_SELF_EXE`. `exec_fd()` has no routing at all, so those exec paths are not covered.
-- A debugger sees the `brk` trap. Coexistence with debuggers was not designed.
+- Raw `svc` calls outside the main program (linked shared libraries, and code loaded later with `dlopen`) are not patched. In the rootfs (W4 4.2) only the sanitizer runtimes (13 path sites each; ASan does not run on this device anyway), `libwidevinecdm.so` (1) and the loader have such sites.
+- `fexecve`/`execveat` on an fd of an existing file is routed by its path (`readlink`). Only a memfd or a deleted file goes to `exec_fd()`, which has no routing and passes no `PRX_SELF_EXE`, so svcpatch does not apply (W4 4.2 reproduced it with ruff). Android refuses to execute a memfd (EACCES), so in practice only deleted files are affected.
+- A debugger sees the `brk` trap (SIGTRAP at each patched site that runs). Coexistence was not designed and was not tested (no gdb or strace on the device). With automatic detection this applies to every detected program; `PRX_SVCPATCH=0` is the way out, at the cost of untranslated raw path calls. The proot fallback cannot replace it, because proot holds the ptrace slot.
 - Signal stack handling for the trap handler (`sigaltstack`) is not settled.
 - Data words that look like `svc` inside an executable section would be patched. A survey of the 799 dynamic executables in the rootfs (W4 3.1) found none among 1998 candidates. Instead of a disassembly check, a site is skipped when the word before it does not fall through to it (branch, return, `brk`, or reserved A64 space); that filters the start of a literal pool, not data in the middle of one.
 - If restoring the original instruction fails, the process exits with status 134.

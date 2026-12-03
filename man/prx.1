@@ -299,10 +299,15 @@ Chrome), later runs only read the cache entry (well under 1 ms). A site whose
 previous word is not an instruction that falls through to it (a branch, return,
 or a word outside the A64 instruction space) is left alone, since it is
 more likely data than code. Raw
-\fBsvc\fR instructions in shared libraries that are loaded later with
-\fBdlopen\fR are not translated; libc calls are translated by the shim as before.
+\fBsvc\fR instructions in shared libraries (linked ones, and ones loaded later
+with \fBdlopen\fR) are not translated; libc calls are translated by the shim as
+before. A program started with \fBfexecve\fR or \fBexecveat\fR on a deleted
+file gets no svcpatch (an fd of an existing file is routed by its path as
+usual).
 Only aarch64 native sessions use it (not QEMU sessions). A debugger or
-\fBstrace\fR sees a \fBbrk #0x5052\fR trap at each patched site. The program's
+\fBstrace\fR sees a \fBbrk #0x5052\fR trap (SIGTRAP) at each patched site that
+runs; to debug such a program without the traps, run it with
+\fB\-e PRX_SVCPATCH=0\fR (its raw path calls are then not translated). The program's
 own SIGTRAP handlers keep working, because the shim chains \fBsigaction\fR for
 SIGTRAP. The site scan runs once per binary and the result is cached under
 \fI$PRX_HOME/cache/svcpatch/\fR, keyed by device, inode, size, modification
