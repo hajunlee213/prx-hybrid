@@ -2,6 +2,8 @@
 # runtime-limits-e2e.sh - reproduction checks for the runtime limits of issue #2 (see docs/hajun/plan/prx-runtime-limits-plan-2026-12-03.md).
 # R1 is a regression check that passes today (shim route: sudo sees uid 0). R2-R4 are known failures (XFAIL) that
 # today reproduce the missing root on the proot route, the missing System D-Bus and the missing PackageKit.
+# Optional bridge mode: RL_SUDO_BRIDGE_DIR=<running prx-sudo-daemon dir> and RL_SUDO_BRIDGE_GUESTBIN=<dir with the
+# sudo wrapper and prx-sudo-client> run R2 through contrib/sudo-bridge, where it must pass.
 # An xfail is expected to fail; an xpass (expected failure that passed) is printed loudly and is not counted as a FAIL,
 # so the test can be updated when the limit is fixed. Only the summary line and the exit status decide the result.
 # Needs an installed prx (default) or PRX=<wrapper> with PRX_HOME=<temp dir>, and a glibc rootfs (default: debian).
@@ -58,17 +60,37 @@ else
 fi
 
 # R2 (XFAIL): proot route. bash is forced under proot; it must be traced, else the check is skipped.
+# Bridge mode: with RL_SUDO_BRIDGE_DIR (dir of a running prx-sudo-daemon) and RL_SUDO_BRIDGE_GUESTBIN (dir holding
+# the sudo wrapper and prx-sudo-client, see contrib/sudo-bridge/README.md), sudo is the bridge wrapper and R2 must
+# PASS (ok/bad, no xfail). Without those variables R2 stays XFAIL.
 if ! have sudo; then skipc "R2 proot: no sudo in the guest"
 else
+  bridge=0
+  bargs=()
+  if [ -n "${RL_SUDO_BRIDGE_DIR:-}" ] || [ -n "${RL_SUDO_BRIDGE_GUESTBIN:-}" ]; then
+    if [ -S "${RL_SUDO_BRIDGE_DIR:-/nonexistent}/sudo.sock" ] && [ -f "${RL_SUDO_BRIDGE_GUESTBIN:-/nonexistent}/sudo" ] \
+       && [ -f "${RL_SUDO_BRIDGE_GUESTBIN:-/nonexistent}/prx-sudo-client" ]; then
+      bridge=1
+      bargs=(-b "$RL_SUDO_BRIDGE_DIR:/tmp/sb" -b "$RL_SUDO_BRIDGE_GUESTBIN:/tmp/sbin"
+             -e SUDO_BRIDGE_SOCK=/tmp/sb/sudo.sock -e SUDO_BRIDGE_CLIENT=/tmp/sbin/prx-sudo-client)
+    else
+      bad "R2 bridge: RL_SUDO_BRIDGE_DIR needs a running daemon socket (sudo.sock) and RL_SUDO_BRIDGE_GUESTBIN needs sudo and prx-sudo-client"
+      echo "$pass passed, $fail failed, $sk skipped, $xf xfail, $xp xpass"; exit 1
+    fi
+  fi
   r2='t=; while IFS= read -r l; do case $l in TracerPid:*) t=${l#TracerPid:};; esac; done < /proc/self/status
 t=${t//[[:space:]]/}; echo "TRACER=$t"
 o=$(sudo -n id -u 2>&1); echo "SUDO_RC=$?"; echo "$o"'
-  out="$(run --no-root-id -e PRX_PROOT_FORCE=/usr/bin/bash -- /usr/bin/bash -c "$r2")"; rc=$?
+  if [ "$bridge" = 1 ]; then r2='PATH=/tmp/sbin:$PATH; '"$r2"; fi
+  out="$(run --no-root-id -e PRX_PROOT_FORCE=/usr/bin/bash ${bargs[@]+"${bargs[@]}"} -- /usr/bin/bash -c "$r2")"; rc=$?
   tr="$(printf '%s\n' "$out" | sed -n 's/^TRACER=//p' | head -n 1)"
   src="$(printf '%s\n' "$out" | sed -n 's/^SUDO_RC=//p' | head -n 1)"
   suid="$(printf '%s\n' "$out" | sed -n '/^SUDO_RC=/{n;p;}' | head -n 1)"
   if [ -z "$tr" ]; then bad "R2 proot: no TRACER line (rc=$rc)"; show "$out"
   elif [ "$tr" = 0 ]; then skipc "R2 proot: bash not traced (TracerPid 0), no proot route here"
+  elif [ "$bridge" = 1 ]; then
+    if [ "$src" = 0 ] && [ "$suid" = 0 ]; then ok "R2 proot via sudo bridge: sudo -n id -u is 0 under proot (TracerPid $tr)"
+    else bad "R2 proot via sudo bridge: sudo -n id -u fails under proot (TracerPid $tr, rc=$src)"; show "$out"; fi
   elif [ "$src" = 0 ] && [ "$suid" = 0 ]; then xpass "R2 proot: sudo -n id -u is 0 under proot (TracerPid $tr)"
   else xfail "R2 proot: sudo -n id -u fails under proot (TracerPid $tr, rc=$src)"; show "$out"; fi
 fi

@@ -186,6 +186,7 @@ If a prx-open daemon socket exists, `prx login` binds its directory into the gue
 - Not a security boundary: LD_PRELOAD + loader patching can be bypassed by static or raw-syscall binaries.
 - glibc rootfs only (no musl). A rootfs of the other architecture needs `qemu-user` (or pemu); i386 needs `qemu-i386`.
 - Guest PAM is `pam_permit` and `sudo` is `NOPASSWD`. Do not run untrusted code in it.
+- With `--no-root-id`, `sudo` fails in processes on the proot fallback that have no shim (for example children of a dynamic Go program). An opt-in workaround is the sudo bridge in `contrib/sudo-bridge/`.
 - Loader patching depends on glibc machine code and may fail on some versions.
 - With proot 5.4.0 on some newer kernels (seen on Linux 7.0), proot's seccomp acceleration makes the proot fallback exit with status 255 and no message. Pass `-e PROOT_NO_SECCOMP=1` to `prx login`; setting it in the host environment is not forwarded to proot.
 

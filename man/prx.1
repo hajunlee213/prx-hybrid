@@ -290,7 +290,8 @@ a process can therefore disagree with \fI/etc/sudoers\fR or the setuid check and
 fail. Either log in with the default fake root (\fBprx login\fR NAME, without
 \fB\-\-no\-root\-id\fR), or run \fBsudo\fR from a dynamically linked shell
 outside
-the proot-run process.
+the proot-run process. An opt-in workaround is the sudo bridge in
+\fIcontrib/sudo-bridge/\fR (see its README).
 .PP
 The svcpatch (for programs named in \fBPRX_RAWSYS\fR, and for detected ones)
 patches only the code of the main program. Detection scans every dynamic

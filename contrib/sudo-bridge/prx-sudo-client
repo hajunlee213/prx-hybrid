@@ -1,0 +1,145 @@
+#!/usr/bin/python3
+"""prx sudo bridge, guest side: run a command on the Termux host through prx-sudo-daemon.
+
+Usage (the sudo wrapper calls this): prx-sudo-client [--keep-env] -- CMD [ARGS...]
+Sends fds 0-2, cwd, the env subset and argv; forwards SIGINT/SIGTERM/SIGHUP/SIGQUIT to the
+host command; exits with the command's exit status.
+"""
+
+import array
+import json
+import os
+import signal
+import socket
+import struct
+import sys
+
+SOCK_DEFAULT = "/tmp/prx-open/sudo.sock"
+FORWARD = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+ENV_DEFAULT = {"TERM", "LANG", "DEBIAN_FRONTEND", "COLUMNS", "LINES"}
+ENV_NEVER = {"PATH", "HOME"}
+ENV_DENY_PREFIX = ("PRX_", "LD_", "PROOT_")
+MAX_MSG = 1 << 20
+NOT_RUNNING = ("sudo (prx bridge): host daemon not running; "
+               "start it on the Termux host with: prx-sudo-daemon ensure")
+
+_sock = None
+_pending = []
+
+
+def select_env(env, keep_all):
+    out = {}
+    for k, v in env.items():
+        if k in ENV_NEVER or k.startswith(ENV_DENY_PREFIX):
+            continue
+        if keep_all or k in ENV_DEFAULT or k.startswith("LC_"):
+            out[k] = v
+    return out
+
+
+def send_signal(signum):
+    if _sock is None:
+        _pending.append(signum)
+        return
+    try:
+        _sock.sendall(json.dumps({"signal": int(signum)}).encode("ascii") + b"\n")
+    except OSError:
+        pass
+
+
+def on_signal(signum, _frame):
+    send_signal(signum)
+
+
+def client_fd(i):
+    try:
+        os.fstat(i)
+        return i
+    except OSError:
+        return os.open(os.devnull, os.O_RDWR)
+
+
+def main(args):
+    global _sock
+    for s in FORWARD:
+        signal.signal(s, on_signal)
+    keep = False
+    if args[:1] == ["--keep-env"]:
+        keep, args = True, args[1:]
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if not args:
+        sys.stderr.write("usage: prx-sudo-client [--keep-env] -- CMD [ARGS...]\n")
+        return 1
+
+    sock_path = os.environ.get("SUDO_BRIDGE_SOCK", SOCK_DEFAULT)
+    try:
+        body = json.dumps({
+            "v": 1,
+            "argv": args,
+            "cwd": os.getcwd(),
+            "env": select_env(dict(os.environ), keep),
+            "container": os.environ.get("SUDO_BRIDGE_CONTAINER", "debian"),
+            "keep_env": keep,
+        }).encode("utf-8")
+    except (OSError, UnicodeEncodeError) as exc:
+        sys.stderr.write(f"sudo (prx bridge): cannot build the request: {exc}\n")
+        return 1
+    if len(body) > MAX_MSG:
+        sys.stderr.write("sudo (prx bridge): request too large (argv or env)\n")
+        return 1
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(sock_path)
+    except (FileNotFoundError, ConnectionRefusedError):
+        sys.stderr.write(NOT_RUNNING + "\n")
+        return 1
+    except OSError as exc:
+        sys.stderr.write(f"sudo (prx bridge): cannot connect to {sock_path}: {exc.strerror}\n")
+        return 1
+    _sock = s
+
+    data = struct.pack(">I", len(body)) + body
+    fds = [client_fd(i) for i in range(3)]
+    try:
+        sent = s.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+        if sent < len(data):
+            s.sendall(data[sent:])
+    except OSError as exc:
+        sys.stderr.write(f"sudo (prx bridge): send failed: {exc.strerror}\n")
+        return 1
+    while _pending:
+        send_signal(_pending.pop(0))
+
+    buf = b""
+    try:
+        while b"\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    except OSError as exc:
+        sys.stderr.write(f"sudo (prx bridge): receive failed: {exc.strerror}\n")
+        return 1
+    line = buf.split(b"\n", 1)[0]
+    if not line:
+        sys.stderr.write("sudo (prx bridge): host daemon closed the connection without an exit status\n")
+        return 1
+    try:
+        rep = json.loads(line)
+    except ValueError:
+        sys.stderr.write("sudo (prx bridge): bad reply from host daemon\n")
+        return 1
+    if not isinstance(rep, dict):
+        return 1
+    if rep.get("error"):
+        sys.stderr.write(f"sudo (prx bridge): {rep['error']}\n")
+    code = rep.get("exit")
+    if isinstance(code, int) and not isinstance(code, bool) and 0 <= code <= 255:
+        return code
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

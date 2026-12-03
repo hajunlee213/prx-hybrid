@@ -1,0 +1,524 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""Host side of the prx sudo bridge: run a command from a guest proot session as fake root in a prx login.
+
+Protocol, one connection per command (see contrib/sudo-bridge/README.md):
+  client -> daemon: 4-byte big-endian length + JSON body, sent with SCM_RIGHTS carrying fds 0, 1, 2
+  client -> daemon: optional lines {"signal": N} while the command runs (N in SIGINT, SIGTERM, SIGHUP, SIGQUIT)
+  daemon -> client: one line {"exit": code} (128+sig if killed) and close; {"error": "..."} may precede it
+"""
+
+import array
+import fcntl
+import json
+import os
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+PREFIX = os.environ.get("PREFIX", "/data/data/com.termux/files/usr")
+SOCK_DIR = os.environ.get("SUDO_BRIDGE_DIR", os.path.join(PREFIX, "tmp", "prx-open"))
+SOCK_PATH = os.path.join(SOCK_DIR, "sudo.sock")
+# Not daemon.lock: prx-open-daemon uses that name in the same directory.
+LOCK_PATH = os.path.join(SOCK_DIR, "sudo-daemon.lock")
+LOG_PATH = os.environ.get("SUDO_BRIDGE_LOG", os.path.expanduser("~/.cache/prx-sudo-daemon.log"))
+PRX = os.environ.get("SUDO_BRIDGE_PRX") or os.path.expanduser("~/.local/bin/prx")
+MAX_LOG_BYTES = 1024 * 1024
+MAX_MSG = 1 << 20
+MAX_ARGV = 1024
+MAX_CTRL_BUF = 4096
+MAX_CLIENTS = 8
+HEADER_DEADLINE = 10.0
+KILL_GRACE = 5.0
+FORWARD_SIGNALS = {int(signal.SIGINT), int(signal.SIGTERM), int(signal.SIGHUP), int(signal.SIGQUIT)}
+ENV_DEFAULT = {"TERM", "LANG", "DEBIAN_FRONTEND", "COLUMNS", "LINES"}
+ENV_NEVER = {"PATH", "HOME"}
+ENV_DENY_PREFIX = ("PRX_", "LD_", "PROOT_")
+NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+CONTAINER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+_stop = threading.Event()
+_active_lock = threading.Lock()
+_active = 0
+_threads: list[threading.Thread] = []
+
+
+class BadRequest(Exception):
+    pass
+
+
+def ensure_log_dir() -> None:
+    d = os.path.dirname(LOG_PATH)
+    if d:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+
+
+def log_msg(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    data = f"[{ts}] {msg}\n".encode("utf-8", errors="replace")
+    try:
+        ensure_log_dir()
+        fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            if os.fstat(fd).st_size > MAX_LOG_BYTES:
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def select_env(env: dict, keep_all: bool) -> dict:
+    """The subset of the client's env that may reach the guest session (never PATH or HOME)."""
+    out = {}
+    for k, v in env.items():
+        if k in ENV_NEVER or k.startswith(ENV_DENY_PREFIX):
+            continue
+        if keep_all or k in ENV_DEFAULT or k.startswith("LC_"):
+            out[k] = v
+    return out
+
+
+def parse_body(raw: bytes) -> dict:
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise BadRequest("body is not JSON")
+    if not isinstance(body, dict) or body.get("v") != 1:
+        raise BadRequest("unsupported protocol version")
+    argv = body.get("argv")
+    if (not isinstance(argv, list) or not argv or len(argv) > MAX_ARGV
+            or not all(isinstance(a, str) and "\0" not in a for a in argv)):
+        raise BadRequest("bad argv")
+    cwd = body.get("cwd")
+    if not isinstance(cwd, str) or not cwd.startswith("/") or "\0" in cwd or len(cwd) > 4096:
+        raise BadRequest("bad cwd")
+    env = body.get("env", {})
+    if not isinstance(env, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and NAME_RE.fullmatch(k) and "\0" not in v
+            for k, v in env.items()):
+        raise BadRequest("bad env")
+    container = body.get("container", "debian")
+    if not isinstance(container, str) or not CONTAINER_RE.fullmatch(container):
+        raise BadRequest("bad container")
+    keep = body.get("keep_env", False)
+    if not isinstance(keep, bool):
+        raise BadRequest("bad keep_env")
+    return {"argv": argv, "cwd": cwd, "env": env, "container": container, "keep_env": keep}
+
+
+def recv_request(conn: socket.socket):
+    """Read the framed request and its fds. Returns (fds, body, leftover); closes any fds on error."""
+    fds: list[int] = []
+    buf = bytearray()
+    total = None
+    conn.settimeout(HEADER_DEADLINE)
+    try:
+        while True:
+            if total is None and len(buf) >= 4:
+                total = struct.unpack(">I", bytes(buf[:4]))[0]
+                if total > MAX_MSG:
+                    raise BadRequest("message too large")
+            if total is not None and len(buf) >= 4 + total:
+                break
+            msg, anc, flags, _addr = conn.recvmsg(65536, socket.CMSG_SPACE(4 * 4))
+            for level, typ, data in anc:
+                if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+                    arr = array.array("i")
+                    arr.frombytes(data[: len(data) - (len(data) % arr.itemsize)])
+                    fds.extend(arr)
+            if flags & socket.MSG_CTRUNC:
+                raise BadRequest("control data truncated")
+            if not msg:
+                raise BadRequest("connection closed before the request")
+            buf.extend(msg)
+        if len(fds) != 3:
+            raise BadRequest("expected fds 0, 1, 2")
+    except BaseException:
+        close_fds(fds)
+        raise
+    conn.settimeout(None)
+    return fds, bytes(buf[4 : 4 + total]), bytes(buf[4 + total :])
+
+
+def close_fds(fds: list[int]) -> None:
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def reset_signals() -> None:
+    """preexec: the guest must start with default dispositions, even if the daemon inherited SIG_IGN."""
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(s, signal.SIG_DFL)
+
+
+def child_env() -> dict:
+    env = dict(os.environ)
+    env.pop("LD_PRELOAD", None)
+    env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
+def group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def terminate_group(proc: subprocess.Popen) -> None:
+    """SIGTERM the group this daemon created, SIGKILL it after KILL_GRACE. Never any other pgid."""
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + KILL_GRACE
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and not group_alive(pgid):
+            return
+        time.sleep(0.1)
+    log_msg(f"KILL pgid={pgid} after {KILL_GRACE:.0f}s grace")
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def handle_control(line: bytes, proc: subprocess.Popen) -> None:
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        return
+    sig = msg.get("signal") if isinstance(msg, dict) else None
+    if isinstance(sig, int) and not isinstance(sig, bool) and sig in FORWARD_SIGNALS and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+
+
+def supervise(conn: socket.socket, proc: subprocess.Popen, leftover: bytes) -> bool:
+    """Wait for the child while reading control lines. Returns True if the client went away first."""
+    buf = bytearray(leftover)
+    gone = False
+    while True:
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                break
+            line = bytes(buf[:nl])
+            del buf[: nl + 1]
+            handle_control(line, proc)
+        if len(buf) > MAX_CTRL_BUF:
+            gone = True
+            break
+        if proc.poll() is not None:
+            break
+        if _stop.is_set():
+            gone = True
+            break
+        ready, _, _ = select.select([conn], [], [], 0.2)
+        if not ready:
+            continue
+        try:
+            chunk = conn.recv(4096)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            gone = True
+            break
+        buf.extend(chunk)
+    if gone and proc.poll() is None:
+        terminate_group(proc)
+    return gone
+
+
+def reply(conn: socket.socket, obj: dict) -> None:
+    try:
+        conn.sendall(json.dumps(obj).encode("utf-8") + b"\n")
+    except OSError:
+        pass
+
+
+def handle_client(conn: socket.socket, peer_pid: int) -> None:
+    try:
+        fds, raw, leftover = recv_request(conn)
+    except BadRequest as exc:
+        log_msg(f"REJECTED {exc} peer_pid={peer_pid}")
+        reply(conn, {"exit": 1, "error": f"bad request: {exc}"})
+        return
+    try:
+        req = parse_body(raw)
+    except BadRequest as exc:
+        close_fds(fds)
+        log_msg(f"REJECTED {exc} peer_pid={peer_pid}")
+        reply(conn, {"exit": 1, "error": f"bad request: {exc}"})
+        return
+
+    cmd = [PRX, "login", req["container"], "-w", req["cwd"]]
+    for k, v in select_env(req["env"], req["keep_env"]).items():
+        cmd += ["-e", f"{k}={v}"]
+    cmd += ["--"] + req["argv"]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=fds[0],
+            stdout=fds[1],
+            stderr=fds[2],
+            env=child_env(),
+            start_new_session=True,
+            close_fds=True,
+            preexec_fn=reset_signals,
+        )
+    except OSError as exc:
+        close_fds(fds)
+        log_msg(f"ERROR cannot start prx peer_pid={peer_pid} err={exc}")
+        reply(conn, {"exit": 1, "error": f"cannot start prx: {exc.strerror or exc}"})
+        return
+    close_fds(fds)
+    log_msg(f"START peer_pid={peer_pid} pgid={proc.pid} container={req['container']} "
+            f"argv0={os.path.basename(req['argv'][0])} nargs={len(req['argv']) - 1}")
+
+    gone = supervise(conn, proc, leftover)
+    rc = proc.wait()
+    code = 128 - rc if rc < 0 else rc
+    log_msg(f"EXIT pgid={proc.pid} code={code}" + (" (client gone)" if gone else ""))
+    if not gone:
+        reply(conn, {"exit": code})
+
+
+def peer_cred(conn: socket.socket) -> tuple[int, int]:
+    so_peercred = getattr(socket, "SO_PEERCRED", 17)
+    try:
+        pid, uid, _gid = struct.unpack("iII", conn.getsockopt(socket.SOL_SOCKET, so_peercred, 12))
+        return pid, uid
+    except (OSError, struct.error):
+        return 0, -1
+
+
+def worker(conn: socket.socket, peer_pid: int) -> None:
+    global _active
+    try:
+        handle_client(conn, peer_pid)
+    except Exception as exc:  # keep the daemon alive whatever one client does
+        log_msg(f"ERROR client handler peer_pid={peer_pid} err={exc!r}")
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        with _active_lock:
+            _active -= 1
+
+
+def serve(srv: socket.socket) -> None:
+    global _active
+    while not _stop.is_set():
+        ready, _, _ = select.select([srv], [], [], 0.5)
+        if not ready:
+            continue
+        try:
+            conn, _addr = srv.accept()
+        except OSError:
+            continue
+        peer_pid, peer_uid = peer_cred(conn)
+        if peer_uid != os.getuid():
+            log_msg(f"REJECTED unauthorized uid={peer_uid} pid={peer_pid}")
+            conn.close()
+            continue
+        with _active_lock:
+            busy = _active >= MAX_CLIENTS
+            if not busy:
+                _active += 1
+        if busy:
+            reply(conn, {"exit": 1, "error": "daemon busy"})
+            conn.close()
+            continue
+        t = threading.Thread(target=worker, args=(conn, peer_pid), daemon=True)
+        _threads.append(t)
+        t.start()
+        _threads[:] = [x for x in _threads if x.is_alive()]
+
+
+def _handle_term(_signum, _frame) -> None:
+    _stop.set()
+
+
+def lock_held() -> bool:
+    try:
+        fd = os.open(LOCK_PATH, os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+    finally:
+        os.close(fd)
+
+
+def cmd_run() -> int:
+    os.makedirs(SOCK_DIR, mode=0o700, exist_ok=True)
+    os.chmod(SOCK_DIR, 0o700)
+    lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    os.fchmod(lock_fd, 0o600)
+    # A short retry covers a concurrent `ensure` or `status` probing the lock.
+    for attempt in range(10):
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if attempt == 9:
+                os.close(lock_fd)
+                return 0
+            time.sleep(0.1)
+    os.ftruncate(lock_fd, 0)
+    os.lseek(lock_fd, 0, os.SEEK_SET)
+    os.write(lock_fd, f"{os.getpid()}\n".encode("ascii"))
+
+    signal.signal(signal.SIGTERM, _handle_term)
+    signal.signal(signal.SIGINT, _handle_term)
+    try:
+        os.unlink(SOCK_PATH)
+    except FileNotFoundError:
+        pass
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old_umask = os.umask(0o177)
+    try:
+        srv.bind(SOCK_PATH)
+    finally:
+        os.umask(old_umask)
+    os.chmod(SOCK_PATH, 0o600)
+    st = os.stat(SOCK_PATH)
+    bound_id = (st.st_dev, st.st_ino)
+    srv.listen(16)
+
+    log_msg(f"STARTED pid={os.getpid()} sock={SOCK_PATH} prx={PRX}")
+    try:
+        serve(srv)
+    finally:
+        srv.close()
+        for t in list(_threads):
+            t.join(KILL_GRACE + 3.0)
+        try:
+            cur = os.stat(SOCK_PATH)
+            if (cur.st_dev, cur.st_ino) == bound_id:
+                os.unlink(SOCK_PATH)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+        log_msg(f"STOPPED pid={os.getpid()}")
+    return 0
+
+
+def cmd_ensure() -> int:
+    if lock_held():
+        return 0
+    ensure_log_dir()
+    fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.realpath(__file__), "run"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=fd,
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        os.close(fd)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if lock_held() and os.path.exists(SOCK_PATH):
+            return 0
+        time.sleep(0.05)
+    sys.stderr.write("prx-sudo-daemon: did not start; see " + LOG_PATH + "\n")
+    return 1
+
+
+def cmd_status() -> int:
+    if lock_held():
+        print("running")
+        return 0
+    print("stopped")
+    return 1
+
+
+def cmd_stop() -> int:
+    if not lock_held():
+        print("stopped")
+        return 0
+    pid = 0
+    for attempt in range(7):
+        try:
+            with open(LOCK_PATH, "rb") as f:
+                raw = f.read(64).decode("ascii", errors="replace").strip()
+            pid = int(raw)
+            break
+        except (OSError, ValueError):
+            time.sleep(0.05)
+    if pid <= 0:
+        sys.stderr.write("prx-sudo-daemon: lock held but no pid recorded\n")
+        return 1
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            tokens = [t.decode("utf-8", errors="replace") for t in f.read().split(b"\0") if t]
+    except OSError:
+        tokens = []
+    if not any(os.path.basename(t) == "prx-sudo-daemon" for t in tokens):
+        sys.stderr.write(f"prx-sudo-daemon: pid {pid} from the lock is not a prx-sudo-daemon; not touched\n")
+        return 1
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return 0
+    deadline = time.monotonic() + KILL_GRACE + 5.0
+    while time.monotonic() < deadline:
+        if not lock_held():
+            print("stopped")
+            return 0
+        time.sleep(0.1)
+    sys.stderr.write(f"prx-sudo-daemon: pid {pid} did not stop in time\n")
+    return 1
+
+
+def main() -> int:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if cmd == "run":
+        return cmd_run()
+    if cmd == "ensure":
+        return cmd_ensure()
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "stop":
+        return cmd_stop()
+    sys.stderr.write("Usage: prx-sudo-daemon {run|ensure|status|stop}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

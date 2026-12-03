@@ -1,0 +1,67 @@
+#!/bin/sh
+# prx sudo bridge, guest wrapper (install as /usr/local/bin/sudo; see README.md in this directory).
+# Outside proot: exec the real sudo, unchanged. Under proot (no uid 0, no setuid check): run the
+# command on the Termux host through prx-sudo-daemon, as fake root in a prx login.
+in_proot=0
+if [ -n "${PROOT_TMP_DIR:-}" ]; then
+  in_proot=1
+elif [ -r /proc/self/status ]; then
+  tpid=""
+  while IFS= read -r line; do
+    case "$line" in
+      TracerPid:*) tpid="${line#TracerPid:}"; tpid="${tpid#"${tpid%%[! 	]*}"}"; break ;;
+    esac
+  done < /proc/self/status
+  if [ -n "$tpid" ] && [ "$tpid" != 0 ] && [ -r "/proc/$tpid/comm" ]; then
+    IFS= read -r tcomm < "/proc/$tpid/comm" 2>/dev/null || tcomm=""
+    case "$tcomm" in
+      proot|proot-*) in_proot=1 ;;
+    esac
+  fi
+fi
+
+if [ "$in_proot" -eq 0 ]; then
+  exec /usr/bin/sudo "$@"
+fi
+
+client="${SUDO_BRIDGE_CLIENT:-/usr/local/lib/prx-sudo/prx-sudo-client}"
+
+unsupported() {
+  echo "sudo (prx bridge): option $1 not supported under proot; run sudo from the XFCE terminal or a fake-root 'prx login'" >&2
+  exit 1
+}
+
+keep=0
+login=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -n) shift ;;
+    -E) keep=1; shift ;;
+    -u)
+      [ "$#" -ge 2 ] || { echo "sudo (prx bridge): -u needs a user name" >&2; exit 1; }
+      case "$2" in
+        root|0) ;;
+        *) unsupported "-u $2" ;;
+      esac
+      shift 2 ;;
+    -uroot|-u0) shift ;;
+    -i|-s) login=1; shift ;;
+    --) shift; break ;;
+    -*) unsupported "$1" ;;
+    *) break ;;
+  esac
+done
+
+if [ "$login" -eq 1 ]; then
+  [ "$#" -eq 0 ] || unsupported "-i/-s with a command"
+  set -- /bin/bash -l
+fi
+if [ "$#" -eq 0 ]; then
+  echo "usage: sudo [-n] [-E] [-u root] [-i|-s] [--] command [args...]" >&2
+  exit 1
+fi
+
+if [ "$keep" -eq 1 ]; then
+  exec /usr/bin/python3 "$client" --keep-env -- "$@"
+fi
+exec /usr/bin/python3 "$client" -- "$@"
