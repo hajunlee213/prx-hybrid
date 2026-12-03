@@ -23,6 +23,7 @@ Today, programs with raw syscalls are selected by name (`PRX_RAWSYS`, `PRX_PROOT
 | Static ELF, upstream proot | no `PT_INTERP`; no escape | proot, fully traced | stay traced |
 | Static ELF, no proot | no `PT_INTERP`; `PRX_PROOT=0` or no proot found | runs on the host, no path translation | none |
 | Dynamic ELF with the Android linker as interpreter | `PT_INTERP` is `/system/bin/linker64` or `linker`; program in an identity bind | runs on the host | none (`PRX_PROOT_FORCE` overrides this) |
+| Dynamic ELF in an identity bind whose interpreter is not in the rootfs | `PT_INTERP` not found under the rootfs | runs on the host | none |
 | Named in `PRX_PROOT_SKIP` | name match | the rules above are ignored: dynamic programs use the shim only, static ones run on the host | none |
 | QEMU or pemu session | rootfs of another architecture, or `PRX_QEMU` set | run under qemu-user or pemu; proot and svcpatch off | none |
 

@@ -26,5 +26,8 @@
 #include "shim/proc.h"      /* capabilities, prctl, uname, sysinfo          */
 #include "shim/cred.h"      /* setuid family, groups (virtual credentials)  */
 #include "shim/pwdb.h"      /* passwd / group lookups, credential encoding  */
+#include "shim/exec_util.h" /* exec helpers: arena, env filters, ELF readers */
+#include "shim/route.h"     /* exec routes: list matching, classify_exec    */
+#include "shim/proot.h"     /* proot argv / env, --prx-escape targets       */
 #include "shim/exec.h"      /* exec / spawn / system / popen                */
 #include "shim/resolve.h"   /* IPv4/IPv6, /etc/hosts, DNS, getaddrinfo      */
