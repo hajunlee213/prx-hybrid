@@ -1,10 +1,11 @@
-/* svcpatch.h - PRX_SVCPATCH: a dynamic program runs natively with its raw svc sites patched
+/* svcpatch.h - PRX_RAWSYS: a dynamic program runs natively with its raw svc sites patched
  * Part of the prx shim (unity build: included at the end of exec.h, not a standalone header).
  *
  * Programs that issue svc themselves (Zig, Rust linux_raw, Go, the bun/uv/ruff/mise binaries) never reach
- * the libc wrappers that translate paths, so they see host paths. PRX_SVCPATCH=<list> (matched like
+ * the libc wrappers that translate paths, so they see host paths. PRX_RAWSYS=<list> (matched like
  * PRX_PROOT_FORCE) makes prep_exec run a matching dynamic program through the loader with the shim instead
- * of proot, and the constructor below replaces its svc #0 sites with brk #0x5052. The SIGTRAP handler then
+ * of proot, and the constructor below replaces its svc #0 sites with brk #0x5052. PRX_SVCPATCH=0 turns this
+ * off; a listed program then goes to proot (exec.h, svc_wanted). The SIGTRAP handler then
  * emulates the trapped call: path syscalls go through the shim's syscall() translation, the rest run raw,
  * and pc moves past the site.
  *  - A site whose number is statically known (movz x8|w8,#imm in straight line, <= 8 words up) and outside
@@ -507,15 +508,20 @@ static int svc_main_cb(void*info, unsigned long sz, void*data) {
     return 1;
 }
 
-/* constructor step (init.h): the main program matches PRX_SVCPATCH, so patch its svc sites and install the handler */
+/* constructor step (init.h): the main program passes svc_wanted (the predicate prep_exec uses, exec.h), so patch its
+   svc sites and install the handler. */
 static void svc_setup(void) {
     char hb[PM], file[PM], st[256];
     const char*h;
     u64*addrs = NULL, n = 0, t0 = 0;
     long sc_pg, done = 0;
     int hit = 0, cache = 0;
-    if (!SVC_OK || !g_svcpatch[0] || !g_rl || !g_self_exe[0] || !proot_list_match(g_svcpatch, g_self_exe, NULL))
-        return;
+    if (!g_rawsys[0] || !g_rl || !g_self_exe[0]) return;
+    /* cheap name check first, so programs outside the list pay nothing; then recheck with the host path,
+       so a SKIP or FORCE entry that only matches the real path wins here as it does in prep_exec */
+    if (!svc_wanted(g_proot_skip, g_proot_force, g_rawsys, g_svc_enabled, 1, g_self_exe, NULL)) return;
+    if (tr(AT_FDCWD, g_self_exe, hb, 1, &h) < 0 || SC4(N_newfstatat, AT_FDCWD, h, st, 0) != 0) return;
+    if (!svc_wanted(g_proot_skip, g_proot_force, g_rawsys, g_svc_enabled, 1, g_self_exe, h)) return;
 #ifdef PRX_NO_SECCOMP
     /* the SIGTRAP hooks live in seccomp.h; without them the app's SIGTRAP would replace ours */
     return;
@@ -525,7 +531,6 @@ static void svc_setup(void) {
     if (!g_svc_ph) return;
     sc_pg = sysconf(SVC_SC_PAGESIZE);
     if (sc_pg > 0) g_svc_pg = (u64) sc_pg;
-    if (tr(AT_FDCWD, g_self_exe, hb, 1, &h) < 0 || SC4(N_newfstatat, AT_FDCWD, h, st, 0) != 0) return;
     cache = svc_cache_file(h, file);
     if (cache) addrs = svc_cache_load(file, h, (const u8*) st, &n);
     if (addrs) hit = 1;

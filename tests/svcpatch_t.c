@@ -1,4 +1,4 @@
-/* svcpatch_t.c - raw svc test program for PRX_SVCPATCH (driven by tests/svcpatch-e2e.sh).
+/* svcpatch_t.c - raw svc test program for PRX_RAWSYS (driven by tests/svcpatch-e2e.sh).
  *
  * The path syscalls below are inline "svc #0" instructions in this executable, not libc calls, so
  * only a translation of the main program's own code (svcpatch) can map their guest paths.

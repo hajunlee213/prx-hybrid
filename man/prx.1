@@ -16,7 +16,8 @@ Only code the shim cannot see is sent to a fallback: statically linked programs
 and raw
 .B svc
 syscalls in a program's own code. The in-process fallback
-(\fBPRX_SVCPATCH\fR, aarch64 only) is preferred over the out-of-process one
+(svcpatch, for programs named in \fBPRX_RAWSYS\fR, aarch64 only) is preferred
+over the out-of-process one
 (\fBproot\fR, with the escape when \fBproot-prx\fR is used). A dynamic program
 started under a fallback is handed back to the shim where the escape applies.
 .PP
@@ -90,6 +91,7 @@ Print the version.
 .BR help ", " \-h ", " \-\-help
 Print a usage summary.
 .SH ENVIRONMENT
+.SS User settings
 .TP
 .B PRX_HOME
 Data directory. Default: \fI$XDG_DATA_HOME/prx\fR (\fI~/.local/share/prx\fR).
@@ -107,14 +109,6 @@ Extra compiler flags for the shim, for example \fB\-DPRX_NO_SECCOMP\fR. Run
 .B CC
 C compiler used by \fBprx build\fR.
 .TP
-.B PRX_QEMU
-Path (or command name) of a specific qemu-user binary for cross-architecture
-rootfs.
-.B pemu
-selects the built-in experimental emulator installed in \fI$PRX_HOME/lib\fR (see
-.BR EMULATOR ).
-An i386 rootfs always needs qemu-i386 (there is no native i386 mode).
-.TP
 .B PRX_DNS
 IPv4 and/or IPv6 nameservers to use inside the guest, separated by commas,
 semicolons or blanks. Invalid entries and scoped addresses such as
@@ -125,6 +119,22 @@ are ignored with a warning.
 Set to 1 to leave guest processes running after
 .B prx login
 exits. By default they are terminated.
+.TP
+.B PRX_NO_ARGV0
+Set to 1 to never pass
+.B \-\-argv0
+to the glibc loader. Normally this is detected automatically, because
+.B \-\-argv0
+exists only in glibc 2.33 and later; with an older rootfs the guest shell sees
+its full path as argv[0].
+.TP
+.B PRX_QEMU
+Path (or command name) of a specific qemu-user binary for cross-architecture
+rootfs.
+.B pemu
+selects the built-in experimental emulator installed in \fI$PRX_HOME/lib\fR (see
+.BR EMULATOR ).
+An i386 rootfs always needs qemu-i386 (there is no native i386 mode).
 .TP
 .BR QEMU_CPU ", " QEMU_STRACE ", " QEMU_LOG ", " QEMU_RESERVED_VA ", " QEMU_GUEST_BASE ", " QEMU_PAGESIZE
 Passed through to the emulator when one is used.
@@ -139,14 +149,6 @@ Set to 0 to disable the JIT of the built-in emulator (same as \fBpemu
 .B PEMU_JIT_STATS
 Set to 1 to print JIT block counts and interpreter fallbacks at exit
 (x86_64-guest emulator).
-.TP
-.B PRX_NO_ARGV0
-Set to 1 to never pass
-.B \-\-argv0
-to the glibc loader. Normally this is detected automatically, because
-.B \-\-argv0
-exists only in glibc 2.33 and later; with an older rootfs the guest shell sees
-its full path as argv[0].
 .TP
 .B PRX_PROOT
 Path to a \fBproot\fR binary used as automatic fallback for static or Go ELF
@@ -164,72 +166,43 @@ the proot binary offers \fB\-\-prx\-escape\fR in its \fB\-\-help\fR text, as the
 \fBproot-prx\fR build does. A static target then runs under proot with the
 flag, and a dynamically linked program that proot starts is handed back to the
 shim and runs natively, outside ptrace. Upstream and Termux proot keep the whole
-tree under ptrace. Passed to the shim by \fBprx\fR when the escape applies.
-.TP
-.B PRX_ESC_*
-Internal to the proot escape, not for users. \fBPRX_ESC__\fINAME\fR carries a
-variable that the shim strips for proot. \fBPRX_ESC_LOADER\fR,
-\fBPRX_ESC_LIBPATH\fR, \fBPRX_ESC_TRAMP\fR and \fBPRX_ESC_EXEC\fR are the
-parameters of the escape exec.
-The shim removes them from every child it starts.
-.TP
-.B PRX_PROOT_FORCE
-Colon-separated list of guest paths or basenames forced to run via \fBproot\fR.
-Given as \fB\-e PRX_PROOT_FORCE=\fILIST\fR on \fBprx login\fR, with proot
-fallback
-active, the list is merged with the built-in preset, \fIproot-force.conf\fR and
-any \fBPRX_PROOT_FORCE\fR in the host environment; duplicates are removed and
-the
-result is passed to the guest once. An empty value (\fB\-e PRX_PROOT_FORCE=\fR)
-clears the forced list for that session, including the preset and
-\fIproot-force.conf\fR. Without proot fallback the value is passed unchanged.
-.TP
-.B PRX_PROOT_PRESET
-Set to 0 to disable merging the built-in inline-syscall preset and
-\fIproot-force.conf\fR into \fBPRX_PROOT_FORCE\fR (default 1).
+tree under ptrace.
 .TP
 .B PRX_PROOT_SKIP
 Colon-separated list of guest paths or basenames excluded from \fBproot\fR
-fallback.
+fallback. When a name is in several lists, the precedence is
+\fBPRX_PROOT_SKIP\fR, then \fBPRX_PROOT_FORCE\fR, then \fBPRX_RAWSYS\fR.
+.TP
+.B PRX_PROOT_FORCE
+Colon-separated list of guest paths or basenames that always run under
+\fBproot\fR with a full trace. This is your own list only: there is no built-in
+preset and no conf file. Use it for a program that svcpatch handles badly.
+Given as \fB\-e PRX_PROOT_FORCE=\fILIST\fR on \fBprx login\fR, or set in prx's
+environment; the values are merged and duplicates are removed. An empty value
+(\fB\-e PRX_PROOT_FORCE=\fR) clears the list for that session.
+.TP
+.B PRX_RAWSYS
+Colon-separated list of guest paths or basenames of programs that make raw
+\fBsvc\fR syscalls, so that the shim must translate the paths they use. One
+list, merged from, in order: the built-in preset \fBbun:uv:uvx:ruff:mise\fR
+(see \fBPRX_RAWSYS_PRESET\fR), \fIrawsys.conf\fR in
+\fI~/.config/prx\fR (one name or path per line; \fB#\fR starts a comment; \fB$XDG_CONFIG_HOME\fR is used when
+set), the value inherited from the host environment, and
+\fB\-e PRX_RAWSYS=\fILIST\fR. Duplicates are removed. An empty value
+(\fB\-e PRX_RAWSYS=\fR) clears the list for that session.
+On aarch64 a listed dynamic program runs natively with its raw \fBsvc\fR sites
+patched (svcpatch). When svcpatch is unavailable (not aarch64, or
+\fBPRX_SVCPATCH=0\fR), it runs under \fBproot\fR with a full trace if proot is
+available. In QEMU or pemu sessions the default path is used.
+.TP
+.B PRX_RAWSYS_PRESET
+Set to 0 to leave out the built-in \fBPRX_RAWSYS\fR preset (default 1). Read
+from the host environment, not from \fB\-e\fR.
 .TP
 .B PRX_SVCPATCH
-Colon-separated list of guest paths or basenames whose own raw \fBsvc\fR
-instructions are patched, so that the shim translates the guest paths they
-use. Given as \fB\-e PRX_SVCPATCH=\fILIST\fR on \fBprx login\fR, the list is
-merged with the built-in preset (\fBbun:uv:uvx:ruff:mise\fR),
-\fIsvcpatch.conf\fR in \fI~/.config/prx\fR (one name per line, \fB#\fR starts a
-comment; \fB$XDG_CONFIG_HOME\fR is used when set) and any \fBPRX_SVCPATCH\fR in
-the host environment; duplicates are removed and the result is passed to the
-guest once. An empty value
-(\fB\-e PRX_SVCPATCH=\fR) turns the patch off for that session, including the
-preset and \fIsvcpatch.conf\fR; those programs then go through the proot forced
-list (\fBPRX_PROOT_FORCE\fR) as before. The patched programs run natively, not
-under proot, so the patch also applies without proot fallback. Only dynamically
-linked programs are routed this way; a static program keeps the static rule.
-When a name is in several lists, \fBPRX_PROOT_SKIP\fR is checked first, then
-\fBPRX_SVCPATCH\fR, then \fBPRX_PROOT_FORCE\fR.
-.TP
-.B PRX_SVCPATCH_PRESET
-Set to 0 to leave out the built-in svcpatch preset when merging
-\fBPRX_SVCPATCH\fR (default 1). \fIsvcpatch.conf\fR is still read. This knob is
-read from the host environment, not from \fB\-e\fR.
-.TP
-.B PRX_SVCPATCH_DEBUG
-Set to 1 to print the svcpatch scan statistics, cache use and trap log to
-standard error. Passed into the guest from the host environment when set there.
-.TP
-.B PRX_PROOT_NODEREF
-Set by \fBprx\fR, not by the user: 1 when the \fBproot\fR binary accepts a
-trailing \fB!\fR on a \fB\-b\fR guest path (Termux proot, detected from its
-\fB\-\-help\fR text). The shim then appends \fB!\fR to bind arguments; with any
-other proot the suffix is left off. Not set when there is no proot.
-.TP
-.B PRX_PROOT_TMP
-Set by \fBprx\fR, not by the user: the host-writable directory handed to proot
-as its temporary directory, taken from \fBPROOT_TMP_DIR\fR, then \fBTMPDIR\fR,
-then \fI$PREFIX/tmp\fR, then \fI/tmp\fR. It is passed for every native session,
-including those run with \fB\-\-no\-proot\-fallback\fR; QEMU sessions do not
-get it.
+A switch, not a list. Set to 0 to turn svcpatch off: programs named in
+\fBPRX_RAWSYS\fR then go to \fBproot\fR with a full trace instead. Default 1.
+\fB\-e PRX_SVCPATCH=0\fR works too.
 .TP
 .B PRX_OPEN_AUTO
 Desktop integration (optional). Set to 0 to disable automatically binding the
@@ -242,6 +215,46 @@ Desktop integration (optional). Directory that holds the \fBprx-open\fR daemon
 socket (a file named \fIsocket\fR) for the automatic bind described under
 \fBPRX_OPEN_AUTO\fR. Checked first; then \fI$PREFIX/tmp/prx-open\fR and
 \fI$TMPDIR/prx-open\fR. Set it in prx's own environment, not with \fB\-e\fR.
+.SS Debugging
+.TP
+.B PRX_SVCPATCH_DEBUG
+Set to 1 to print the svcpatch scan statistics, cache use and a summary to
+standard error; 2 also logs each trap. Passed into the guest from the host
+environment when set there.
+.TP
+.B \-\-trace
+Syscall and seccomp tracing for \fBprx login\fR; see \fBCOMMANDS\fR.
+.SS Internal
+Set by \fBprx\fR and passed to the shim. Not for users.
+.TP
+.B PRX_PROOT_TMP
+The host-writable directory handed to proot as its temporary directory, taken
+from \fBPROOT_TMP_DIR\fR, then \fBTMPDIR\fR, then \fI$PREFIX/tmp\fR, then
+\fI/tmp\fR. It is passed for every native session, including those run with
+\fB\-\-no\-proot\-fallback\fR; QEMU sessions do not get it.
+.TP
+.B PRX_PROOT_FLAGS
+Extra flags for the proot command line, as computed by \fBprx\fR.
+.TP
+.B PRX_PROOT_NODEREF
+1 when the \fBproot\fR binary accepts a trailing \fB!\fR on a \fB\-b\fR guest
+path (Termux proot, detected from its \fB\-\-help\fR text). The shim then
+appends \fB!\fR to bind arguments; with any other proot the suffix is left off.
+Not set when there is no proot.
+.TP
+.B PRX_ESC_*
+Internal to the proot escape. \fBPRX_ESC__\fINAME\fR carries a variable that
+the shim strips for proot. \fBPRX_ESC_LOADER\fR, \fBPRX_ESC_LIBPATH\fR,
+\fBPRX_ESC_TRAMP\fR and \fBPRX_ESC_EXEC\fR are the parameters of the escape exec.
+The shim removes them from every child it starts.
+.TP
+.BR PRX_ROOTFS ", " PRX_SHIM ", " PRX_LOADER ", " PRX_LIBPATH ", " PRX_BIND
+The guest root directory, the shim library, the patched loader, its library
+path, and the \fB\-b\fR bind list.
+.TP
+.BR PRX_SESSION ", " PRX_SELF_EXE ", " PRX_FAKEROOT ", " PRX_VUSER ", " PRX_CRED ", " PRX_TRACE
+The session token, the guest shell path, the fake-root flag, the virtual user
+and credential state, and the \fB\-\-trace\fR switch.
 .SH EMULATOR
 .B pemu
 is a small, experimental user-mode emulator that can replace qemu-user:
@@ -270,7 +283,8 @@ fail. Either log in with the default fake root (\fBprx login\fR NAME, without
 outside
 the proot-run process.
 .PP
-The svcpatch (\fBPRX_SVCPATCH\fR) patches only the code of the main program. Raw
+The svcpatch (for programs named in \fBPRX_RAWSYS\fR) patches only the code of
+the main program. Raw
 \fBsvc\fR instructions in shared libraries that are loaded later with
 \fBdlopen\fR are not translated; libc calls are translated by the shim as before.
 Only aarch64 native sessions use it (not QEMU sessions). A debugger or
@@ -306,6 +320,6 @@ Downloaded rootfs archives.
 Per-binary svcpatch site cache, written atomically. A missing or unusable cache
 only means the program is scanned again at its next start.
 .TP
-.I ~/.config/prx/svcpatch.conf
-Optional list of names merged into \fBPRX_SVCPATCH\fR (\fB$XDG_CONFIG_HOME\fR is
+.I ~/.config/prx/rawsys.conf
+Optional list of names merged into \fBPRX_RAWSYS\fR (\fB$XDG_CONFIG_HOME\fR is
 used when set).

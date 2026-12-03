@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# svcpatch-e2e.sh - end-to-end checks of PRX_SVCPATCH through an installed prx.
+# svcpatch-e2e.sh - end-to-end checks of PRX_RAWSYS (svcpatch) through an installed prx.
 # The raw svc sites of a dynamic program are patched, so the shim translates the guest paths they use
 # (see man prx.1). Needs an installed prx, an aarch64 glibc rootfs (default: debian), clang with lld.
 # Skips when one of them is missing. tests/svcpatch_t.c is built against the rootfs's libc.so.6, because
 # a rootfs has no crt files or libc.so linker script.
 # PRX_TEST_SVCPATCH_BIN=DIR also runs the real-tool cases; DIR holds aarch64 glibc ruff, bun and mise.
-# The baseline with -e PRX_SVCPATCH= is expected to fail the raw path cases: without the patch those
-# svc calls are not translated.
+# The baseline with -e PRX_SVCPATCH=0 -e PRX_PROOT=0 (the tool still listed in PRX_RAWSYS, svcpatch off,
+# proot off) is expected to fail the raw path cases: without the patch those svc calls are not translated.
 set -u
 PRX="${PRX:-$HOME/.local/bin/prx}"
 NAME="${PRX_E2E_ROOTFS:-debian}"
@@ -56,16 +56,16 @@ cp "$bin" "$hostdir/svcpatch_t"
 
 run() { timeout 180 "$PRX" login "$NAME" "$@" 2>&1; }
 
-# 1. with PRX_SVCPATCH (preset plus svcpatch_t): every case passes and the program is not traced
-out="$(run -e PRX_SVCPATCH=svcpatch_t -- "$guest/svcpatch_t" "$guest")"; rc=$?
+# 1. with PRX_RAWSYS=svcpatch_t: every case passes and the program is not traced
+out="$(run -e PRX_RAWSYS=svcpatch_t -- "$guest/svcpatch_t" "$guest")"; rc=$?
 case "$out" in
-  *"SUMMARY pass=$NCASES fail=0"*) [ "$rc" = 0 ] && ok "svcpatch_t: all $NCASES raw svc cases pass under PRX_SVCPATCH" || bad "svcpatch_t: summary ok but exit $rc" ;;
-  *) bad "svcpatch_t under PRX_SVCPATCH (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/       /' ;;
+  *"SUMMARY pass=$NCASES fail=0"*) [ "$rc" = 0 ] && ok "svcpatch_t: all $NCASES raw svc cases pass under PRX_RAWSYS" || bad "svcpatch_t: summary ok but exit $rc" ;;
+  *) bad "svcpatch_t under PRX_RAWSYS (rc=$rc)"; printf '%s\n' "$out" | sed 's/^/       /' ;;
 esac
 if printf '%s\n' "$out" | grep -qx 'TRACERPID 0'; then ok "svcpatch_t: TracerPid 0 (no ptrace)"; else bad "svcpatch_t: TracerPid is not 0"; printf '%s\n' "$out" | sed 's/^/       /'; fi
 
-# 2. baseline with the patch cleared: the raw guest path calls are not translated, the controls still pass
-out="$(run -e PRX_SVCPATCH= -- "$guest/svcpatch_t" "$guest")"
+# 2. baseline with svcpatch off and no proot: the raw guest path calls are not translated, the controls still pass
+out="$(run -e PRX_RAWSYS=svcpatch_t -e PRX_SVCPATCH=0 -e PRX_PROOT=0 -- "$guest/svcpatch_t" "$guest")"
 for c in openat-abs renameat-tmp newfstatat-abs fork-raw-path; do
   if printf '%s\n' "$out" | grep -q "^FAIL $c "; then ok "without svcpatch: $c fails (raw guest path untranslated, expected)"; else bad "without svcpatch: $c should fail"; printf '%s\n' "$out" | sed 's/^/       /'; fi
 done

@@ -17,10 +17,10 @@ else
 fi
 export HOME="$T/home"
 unset PRX_HOME XDG_DATA_HOME
-# hermetic: never read the caller's proot-force.conf or inherit prx knobs from the caller's shell
+# hermetic: never read the caller's rawsys.conf or inherit prx knobs from the caller's shell
 export XDG_CONFIG_HOME="$T/xdg"
-unset PRX_KEEP PRX_QEMU PRX_PROOT PRX_PROOT_FORCE PRX_PROOT_PRESET PRX_PROOT_SKIP PROOT_TMP_DIR
-unset PRX_SVCPATCH PRX_SVCPATCH_PRESET PRX_SVCPATCH_DEBUG
+unset PRX_KEEP PRX_QEMU PRX_PROOT PRX_PROOT_FORCE PRX_PROOT_SKIP PROOT_TMP_DIR
+unset PRX_RAWSYS PRX_RAWSYS_PRESET PRX_SVCPATCH PRX_SVCPATCH_DEBUG
 pass=0
 ok()   { pass=$((pass+1)); echo "ok   - $1"; }
 fail() { echo "FAIL - $1" >&2; exit 1; }
@@ -29,7 +29,7 @@ bash -n "$PRX" && ok "bash -n prx"
 [ "$("$PRX" --version)" = "prx $(sed -n 's/^PRX_VERSION=//p' "$PRX")" ] && ok "--version"
 "$PRX" help | grep -q 'prx install NAME' && ok "help"
 [ "$("$PRX" -V)" = "$("$PRX" --version)" ] && [ "$("$PRX" version)" = "$("$PRX" --version)" ] && ok "-V and version match --version"
-for w in PRX_KEEP PRX_QEMU=pemu PEMU_JIT PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR '\-\-sha256' '\-\-no-root-id' '\-\-no-seccomp' PRX_SECCOMP PRX_SHIM_CFLAGS '\-\-trace' '\-V' PRX_PROOT_ESCAPE proot-prx PRX_SVCPATCH; do
+for w in PRX_KEEP PRX_QEMU=pemu PEMU_JIT PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR '\-\-sha256' '\-\-no-root-id' '\-\-no-seccomp' PRX_SECCOMP PRX_SHIM_CFLAGS '\-\-trace' '\-V' PRX_PROOT_ESCAPE proot-prx PRX_SVCPATCH PRX_RAWSYS PRX_RAWSYS_PRESET PRX_PROOT_FORCE; do
   "$PRX" help | grep -q -e "$w" || fail "help does not mention $w"
 done
 ok "help documents every option and environment variable"
@@ -486,33 +486,44 @@ printf '#!%s\nexit 0\n' "$SH_BIN" > "$T/qstub"; chmod +x "$T/qstub"
 cp "$SHIMSO" "$HOME/.local/share/prx/lib/libprx-i386.so"
 w="$(PRX_QEMU="$T/qstub" TMPDIR="$T/tmpx" nlaunch pq "$T/mock/proot-nd")"
 if echo "$w" | grep -q '^PRX_QEMU=' && ! echo "$w" | grep -qE '^PRX_PROOT(_TMP|_NODEREF|_FORCE)?='; then ok "QEMU session gets no proot variables"; else fail "QEMU session gets no proot variables ($w)"; fi
+# rawsys.conf (CRLF and comment lines included)
+printf '%s\n' '# user list' '' '  confentry   # trailing comment' > "$T/xdg/prx/rawsys.conf"
+printf 'crentry\r\n' >> "$T/xdg/prx/rawsys.conf"
+RS_CONF="$PRESET:confentry:crentry"
+# a QEMU session still gets PRX_RAWSYS (the shim gates it by arch); no svcpatch or proot-force variables
 w="$(PRX_QEMU="$T/qstub" nlaunch pq "$T/mock/proot-nd")"
-if echo "$w" | grep -q '^PRX_QEMU=' && ! echo "$w" | grep -q '^PRX_SVCPATCH='; then ok "QEMU session gets no svcpatch variables"; else fail "QEMU session gets no svcpatch variables ($w)"; fi
+if echo "$w" | grep -q '^PRX_QEMU=' && echo "$w" | grep -qxF "PRX_RAWSYS=$RS_CONF" && ! echo "$w" | grep -qE '^(PRX_SVCPATCH|PRX_PROOT_FORCE)='; then ok "QEMU session gets PRX_RAWSYS, no svcpatch or proot-force variables"; else fail "QEMU session gets PRX_RAWSYS, no svcpatch or proot-force variables ($w)"; fi
 
-# -e PRX_PROOT_FORCE: one merged value (preset, proot-force.conf, host value, -e value; duplicates removed)
-printf '%s\n' '# user list' '' '  confentry   # trailing comment' > "$T/xdg/prx/proot-force.conf"
-w="$(nlaunch pn "$T/mock/proot-plain" -e PRX_PROOT_FORCE=mytool:bun:confentry)"
-if [ "$(echo "$w" | grep -c '^PRX_PROOT_FORCE=')" = 1 ] && echo "$w" | grep -qxF "PRX_PROOT_FORCE=$PRESET:confentry:mytool"; then ok "-e PRX_PROOT_FORCE merges with preset and proot-force.conf, passed once"; else fail "-e PRX_PROOT_FORCE merges with preset and proot-force.conf, passed once ($w)"; fi
-w="$(PRX_PROOT_FORCE=hostent nlaunch pn "$T/mock/proot-plain" -e PRX_PROOT_FORCE=)"
-if [ "$(echo "$w" | grep -c '^PRX_PROOT_FORCE=')" = 1 ] && echo "$w" | grep -qxF 'PRX_PROOT_FORCE='; then ok "-e PRX_PROOT_FORCE= clears preset, proot-force.conf and the host value"; else fail "-e PRX_PROOT_FORCE= clears preset, proot-force.conf and the host value ($w)"; fi
-w="$(PRX_PROOT_FORCE=hostent nlaunch pn "$T/mock/proot-plain")"
-if echo "$w" | grep -qxF "PRX_PROOT_FORCE=$PRESET:confentry:hostent"; then ok "host PRX_PROOT_FORCE still merges with preset and proot-force.conf"; else fail "host PRX_PROOT_FORCE still merges with preset and proot-force.conf ($w)"; fi
-w="$(nlaunch pn "$T/mock/proot-plain" --no-proot-fallback -e PRX_PROOT_FORCE=mytool)"
-if [ "$(echo "$w" | grep -c '^PRX_PROOT_FORCE=')" = 1 ] && echo "$w" | grep -qxF 'PRX_PROOT_FORCE=mytool'; then ok "-e PRX_PROOT_FORCE passed unchanged without proot fallback"; else fail "-e PRX_PROOT_FORCE passed unchanged without proot fallback ($w)"; fi
-
-# -e PRX_SVCPATCH: one merged value (svcpatch preset, svcpatch.conf, host value, -e value), also without proot fallback
-SVC_PRESET='bun:uv:uvx:ruff:mise'
-printf '%s\n' '# svc list' '' '  svcentry   # trailing comment' > "$T/xdg/prx/svcpatch.conf"
-w="$(nlaunch pn "$T/mock/proot-plain" -e PRX_SVCPATCH=mytool:bun)"
-if [ "$(echo "$w" | grep -c '^PRX_SVCPATCH=')" = 1 ] && echo "$w" | grep -qxF "PRX_SVCPATCH=$SVC_PRESET:svcentry:mytool"; then ok "-e PRX_SVCPATCH merges with the svcpatch preset and svcpatch.conf, passed once"; else fail "-e PRX_SVCPATCH merges with the svcpatch preset and svcpatch.conf, passed once ($w)"; fi
-w="$(PRX_SVCPATCH=hostsvc nlaunch pn "$T/mock/proot-plain" -e PRX_SVCPATCH=)"
-if [ "$(echo "$w" | grep -c '^PRX_SVCPATCH=')" = 1 ] && echo "$w" | grep -qxF 'PRX_SVCPATCH='; then ok "-e PRX_SVCPATCH= clears the svcpatch preset, svcpatch.conf and the host value"; else fail "-e PRX_SVCPATCH= clears the svcpatch preset, svcpatch.conf and the host value ($w)"; fi
-w="$(PRX_SVCPATCH=hostsvc nlaunch pn "$T/mock/proot-plain")"
-if echo "$w" | grep -qxF "PRX_SVCPATCH=$SVC_PRESET:svcentry:hostsvc"; then ok "host PRX_SVCPATCH still merges with the svcpatch preset and svcpatch.conf"; else fail "host PRX_SVCPATCH still merges with the svcpatch preset and svcpatch.conf ($w)"; fi
-w="$(PRX_SVCPATCH_PRESET=0 nlaunch pn "$T/mock/proot-plain")"
-if echo "$w" | grep -qxF 'PRX_SVCPATCH=svcentry'; then ok "PRX_SVCPATCH_PRESET=0 leaves out only the svcpatch preset"; else fail "PRX_SVCPATCH_PRESET=0 leaves out only the svcpatch preset ($w)"; fi
+# PRX_RAWSYS: one merged value (preset, rawsys.conf, host value, -e value; passed once), also without proot fallback
+w="$(nlaunch pn "$T/mock/proot-plain" -e PRX_RAWSYS=mytool:bun)"
+if [ "$(echo "$w" | grep -c '^PRX_RAWSYS=')" = 1 ] && echo "$w" | grep -qxF "PRX_RAWSYS=$RS_CONF:mytool"; then ok "-e PRX_RAWSYS merges with the preset and rawsys.conf, passed once"; else fail "-e PRX_RAWSYS merges with the preset and rawsys.conf, passed once ($w)"; fi
+w="$(PRX_RAWSYS=hostent nlaunch pn "$T/mock/proot-plain" -e PRX_RAWSYS=)"
+if [ "$(echo "$w" | grep -c '^PRX_RAWSYS=')" = 1 ] && echo "$w" | grep -qxF 'PRX_RAWSYS='; then ok "-e PRX_RAWSYS= clears the preset, rawsys.conf and the host value"; else fail "-e PRX_RAWSYS= clears the preset, rawsys.conf and the host value ($w)"; fi
+w="$(PRX_RAWSYS=hostent nlaunch pn "$T/mock/proot-plain")"
+if echo "$w" | grep -qxF "PRX_RAWSYS=$RS_CONF:hostent"; then ok "host PRX_RAWSYS still merges with the preset and rawsys.conf"; else fail "host PRX_RAWSYS still merges with the preset and rawsys.conf ($w)"; fi
+w="$(PRX_RAWSYS_PRESET=0 nlaunch pn "$T/mock/proot-plain")"
+if echo "$w" | grep -qxF 'PRX_RAWSYS=confentry:crentry'; then ok "PRX_RAWSYS_PRESET=0 leaves out only the built-in preset"; else fail "PRX_RAWSYS_PRESET=0 leaves out only the built-in preset ($w)"; fi
 w="$(nlaunch pn "$T/mock/proot-plain" --no-proot-fallback)"
-if echo "$w" | grep -qxF "PRX_SVCPATCH=$SVC_PRESET:svcentry"; then ok "PRX_SVCPATCH is passed without proot fallback"; else fail "PRX_SVCPATCH is passed without proot fallback ($w)"; fi
+if echo "$w" | grep -qxF "PRX_RAWSYS=$RS_CONF"; then ok "PRX_RAWSYS is passed without proot fallback"; else fail "PRX_RAWSYS is passed without proot fallback ($w)"; fi
+
+# PRX_PROOT_FORCE: the user's own list only (no preset, no rawsys.conf); -e merges with the host value,
+# also without proot fallback; -e PRX_PROOT_FORCE= clears it
+w="$(nlaunch pn "$T/mock/proot-plain" -e PRX_PROOT_FORCE=mytool:bun)"
+if [ "$(echo "$w" | grep -c '^PRX_PROOT_FORCE=')" = 1 ] && echo "$w" | grep -qxF 'PRX_PROOT_FORCE=mytool:bun'; then ok "-e PRX_PROOT_FORCE is the user's list only (no preset, no rawsys.conf), passed once"; else fail "-e PRX_PROOT_FORCE is the user's list only (no preset, no rawsys.conf), passed once ($w)"; fi
+w="$(PRX_PROOT_FORCE=hostent nlaunch pn "$T/mock/proot-plain" -e PRX_PROOT_FORCE=)"
+if [ "$(echo "$w" | grep -c '^PRX_PROOT_FORCE=')" = 1 ] && echo "$w" | grep -qxF 'PRX_PROOT_FORCE='; then ok "-e PRX_PROOT_FORCE= clears the host value"; else fail "-e PRX_PROOT_FORCE= clears the host value ($w)"; fi
+w="$(PRX_PROOT_FORCE=hostent nlaunch pn "$T/mock/proot-plain")"
+if echo "$w" | grep -qxF 'PRX_PROOT_FORCE=hostent'; then ok "host PRX_PROOT_FORCE is passed, with no preset added"; else fail "host PRX_PROOT_FORCE is passed, with no preset added ($w)"; fi
+w="$(PRX_PROOT_FORCE=hostent nlaunch pn "$T/mock/proot-plain" --no-proot-fallback -e PRX_PROOT_FORCE=mytool)"
+if [ "$(echo "$w" | grep -c '^PRX_PROOT_FORCE=')" = 1 ] && echo "$w" | grep -qxF 'PRX_PROOT_FORCE=hostent:mytool' && ! echo "$w" | grep -q '^PRX_PROOT='; then ok "-e PRX_PROOT_FORCE is merged without proot fallback too"; else fail "-e PRX_PROOT_FORCE is merged without proot fallback too ($w)"; fi
+
+# PRX_SVCPATCH is a switch: 0 is passed, a host value is not (it was a list), -e passes through as typed
+w="$(PRX_SVCPATCH=0 nlaunch pn "$T/mock/proot-plain")"
+if echo "$w" | grep -qxF 'PRX_SVCPATCH=0'; then ok "PRX_SVCPATCH=0 is passed to the shim"; else fail "PRX_SVCPATCH=0 is passed to the shim ($w)"; fi
+w="$(PRX_SVCPATCH=hostsvc nlaunch pn "$T/mock/proot-plain" -e PRX_SVCPATCH=mytool:bun)"
+if [ "$(echo "$w" | grep -c '^PRX_SVCPATCH=')" = 1 ] && echo "$w" | grep -qxF 'PRX_SVCPATCH=mytool:bun'; then ok "-e PRX_SVCPATCH passes through raw, and no host list is merged in"; else fail "-e PRX_SVCPATCH passes through raw, and no host list is merged in ($w)"; fi
+w="$(PRX_SVCPATCH=hostsvc nlaunch pn "$T/mock/proot-plain")"
+if ! echo "$w" | grep -q '^PRX_SVCPATCH='; then ok "host PRX_SVCPATCH as a list is no longer passed"; else fail "host PRX_SVCPATCH as a list is no longer passed ($w)"; fi
 w="$(PRX_SVCPATCH_DEBUG=1 nlaunch pn "$T/mock/proot-plain")"
 if echo "$w" | grep -qxF 'PRX_SVCPATCH_DEBUG=1'; then ok "host PRX_SVCPATCH_DEBUG is passed to the guest"; else fail "host PRX_SVCPATCH_DEBUG is passed to the guest ($w)"; fi
 

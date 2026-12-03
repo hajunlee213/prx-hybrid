@@ -47,17 +47,17 @@ int main(int argc, char**argv) {
         afree(&a);
     }
 
-    /* PRX_SVCPATCH: the list and debug switch reach a native child, are not passed to a native exec */
+    /* PRX_RAWSYS: the list and debug switch reach a native child, are not passed to a native exec */
     {
-        char *svc_env[] = {"PRX_ROOTFS=/r", "PRX_SHIM=/s.so", "PRX_SVCPATCH=ruff:bun", "PRX_SVCPATCH_DEBUG=1", NULL};
+        char *svc_env[] = {"PRX_ROOTFS=/r", "PRX_SHIM=/s.so", "PRX_RAWSYS=ruff:bun", "PRX_SVCPATCH_DEBUG=1", NULL};
         struct ar a = {{0}, 0};
         g_inited = 0;
         prx_do_init(svc_env);
-        if (strcmp(g_svcpatch, "ruff:bun") != 0 || g_svc_dbg != 1) bad |= 1024;
+        if (strcmp(g_rawsys, "ruff:bun") != 0 || g_svc_dbg != 1 || !g_svc_enabled) bad |= 1024;
         char **ne = mkenv(&a, svc_env, 0, NULL);
         int f_list = 0, f_dbg = 0;
         for (int i = 0; ne && ne[i]; i++) {
-            if (strcmp(ne[i], "PRX_SVCPATCH=ruff:bun") == 0) f_list = 1;
+            if (strcmp(ne[i], "PRX_RAWSYS=ruff:bun") == 0) f_list = 1;
             if (strcmp(ne[i], "PRX_SVCPATCH_DEBUG=1") == 0) f_dbg = 1;
         }
         if (!f_list || !f_dbg) bad |= 2048;
@@ -65,9 +65,45 @@ int main(int argc, char**argv) {
         a.n = 0;
         ne = mkenv(&a, svc_env, 1, NULL);
         for (int i = 0; ne && ne[i]; i++)
-            if (envmatch(ne[i], "PRX_SVCPATCH")) bad |= 4096;
+            if (envmatch(ne[i], "PRX_RAWSYS") || envmatch(ne[i], "PRX_SVCPATCH")) bad |= 4096;
         afree(&a);
-        if (!is_ours("PRX_SVCPATCH=x") || !is_ours("PRX_SVCPATCH_DEBUG=1") || is_ours("PRX_SVCPATCHES=1")) bad |= 8192;
+        if (!is_ours("PRX_RAWSYS=x") || !is_ours("PRX_SVCPATCH=x") || !is_ours("PRX_SVCPATCH_DEBUG=1") || is_ours("PRX_RAWSYSES=1")) bad |= 8192;
+    }
+    /* PRX_SVCPATCH is a switch: 0 turns it off (passed on, also when the environment's value wins), anything else is on */
+    {
+        char *off_env[] = {"PRX_ROOTFS=/r", "PRX_SHIM=/s.so", "PRX_RAWSYS=ruff", "PRX_SVCPATCH=0", NULL};
+        char *on_env[] = {"PRX_ROOTFS=/r", "PRX_SHIM=/s.so", "PRX_SVCPATCH=1", NULL};
+        char *empty_env[] = {NULL};
+        struct ar a = {{0}, 0};
+        int f_off = 0, f_on = 0;
+        g_inited = 0;
+        prx_do_init(off_env);
+        if (g_svc_enabled || eff_svc_on(off_env)) bad |= 4194304;
+        char **ne = mkenv(&a, empty_env, 0, "/bin/sh");
+        for (int i = 0; ne && ne[i]; i++) if (strcmp(ne[i], "PRX_SVCPATCH=0") == 0) f_off = 1;
+        if (!f_off) bad |= 4194304;
+        afree(&a);
+        g_inited = 0;
+        prx_do_init(on_env);
+        if (!g_svc_enabled || !eff_svc_on(on_env)) bad |= 8388608;
+        ne = mkenv(&a, off_env, 0, "/bin/sh");
+        for (int i = 0; ne && ne[i]; i++) if (strcmp(ne[i], "PRX_SVCPATCH=0") == 0) f_on = 1;
+        if (!f_on) bad |= 8388608;
+        afree(&a);
+        g_inited = 0;
+        prx_do_init(empty_env);
+        ne = mkenv(&a, empty_env, 0, "/bin/sh");
+        for (int i = 0; ne && ne[i]; i++) if (envmatch(ne[i], "PRX_SVCPATCH")) bad |= 8388608;
+        afree(&a);
+    }
+    /* svc_wanted: the one svcpatch predicate of prep_exec and svc_setup (SVC_OK limits the positive case to aarch64) */
+    {
+        if (svc_wanted("", "", "ruff:bun", 1, 1, "/usr/bin/ruff", NULL) != SVC_OK) bad |= 16777216;
+        if (svc_wanted("", "ruff", "ruff", 1, 1, "/usr/bin/ruff", NULL)) bad |= 16777216;
+        if (svc_wanted("ruff", "", "ruff", 1, 1, "/usr/bin/ruff", NULL)) bad |= 16777216;
+        if (svc_wanted("", "", "ruff", 0, 1, "/usr/bin/ruff", NULL)) bad |= 16777216;
+        if (svc_wanted("", "", "ruff", 1, 0, "/usr/bin/ruff", NULL)) bad |= 16777216;
+        if (svc_wanted("", "", "bun", 1, 1, "/usr/bin/ruff", NULL)) bad |= 16777216;
     }
 #if defined(__aarch64__)
     /* svcpatch: static syscall numbers of the svc sites (movz x8|w8 straight line, <= 8 words up) */

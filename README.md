@@ -10,12 +10,13 @@ Current version: **1.0.1** (see [Changelog](#changelog)).
 
 The shim and the patched loader are the default path for every program. Only code the shim cannot see goes to a fallback: static ELF files, and raw syscalls in a program's own code. A dynamic program started under a fallback is handed back to the shim. The in-process fallback (svcpatch) is preferred over the out-of-process one (proot, with the escape).
 
-Today, programs with raw syscalls are selected by name (`PRX_SVCPATCH`, `PRX_PROOT_FORCE`), not detected from the binary. The table shows which path each kind of target takes.
+Today, programs with raw syscalls are selected by name (`PRX_RAWSYS`, `PRX_PROOT_FORCE`), not detected from the binary. The table shows which path each kind of target takes.
 
 | Target | How it is detected | Path | Children |
 | --- | --- | --- | --- |
 | Dynamic glibc ELF | `PT_INTERP` present | patched loader + shim (default) | stay in the shim |
-| Dynamic ELF named in `PRX_SVCPATCH` | name match; aarch64 only (ignored elsewhere) | shim, with its raw `svc #0` sites patched to in-process traps (svcpatch) | stay in the shim |
+| Dynamic ELF named in `PRX_RAWSYS`, aarch64 | name match | shim, with its raw `svc #0` sites patched to in-process traps (svcpatch) | stay in the shim |
+| Dynamic ELF named in `PRX_RAWSYS`, svcpatch unavailable (`PRX_SVCPATCH=0` or not aarch64) | name match; proot enabled (otherwise the default path) | proot, fully traced | stay traced |
 | Dynamic Go ELF | Go runtime detected; proot enabled | proot, fully traced | stay traced (no escape) |
 | Dynamic ELF named in `PRX_PROOT_FORCE` | name match; proot enabled | proot, fully traced | stay traced |
 | Static ELF, `proot-prx` | no `PT_INTERP`; proot accepts `--prx-escape` | proot with the escape | dynamic children return to the shim |
@@ -25,9 +26,9 @@ Today, programs with raw syscalls are selected by name (`PRX_SVCPATCH`, `PRX_PRO
 | Named in `PRX_PROOT_SKIP` | name match | the rules above are ignored: dynamic programs use the shim only, static ones run on the host | none |
 | QEMU or pemu session | rootfs of another architecture, or `PRX_QEMU` set | run under qemu-user or pemu; proot and svcpatch off | none |
 
-When a name is in several lists, the precedence is `PRX_PROOT_SKIP` > `PRX_SVCPATCH` > `PRX_PROOT_FORCE`.
+When a name is in several lists, the precedence is `PRX_PROOT_SKIP` > `PRX_PROOT_FORCE` > `PRX_RAWSYS`.
 
-A child started with an empty environment (`env -i`) keeps the session's proot and svcpatch settings unless it sets those variables itself, because unset values fall back to the session's values.
+A child started with an empty environment (`env -i`) keeps the session's proot, svcpatch and list settings unless it sets those variables itself, because unset values fall back to the session's values.
 
 For the design history, see [docs/design.md](docs/design.md).
 
@@ -112,10 +113,21 @@ Always pass `--sha256`; without it the archive's integrity is not verified. See 
 | `PRX_QEMU` | Specific `qemu-user` binary; `PRX_QEMU=pemu` selects the built-in emulator. |
 | `PRX_PROOT` | proot binary for the static and Go fallback; `0` disables it. Default: `proot-prx` in `PATH`, else `proot`. |
 | `PRX_PROOT_ESCAPE` | `0` turns off the proot escape (see [proot fallback](#proot-fallback)). |
+| `PRX_PROOT_SKIP` | Colon list of guest paths or names excluded from the proot fallback and from svcpatch: they run on the plain shim. Checked first (see [How it works](#how-it-works)). |
+| `PRX_PROOT_FORCE` | Colon list of guest paths or names that always run under proot (full trace). Your list only: no preset and no conf file. Use it for a program that svcpatch handles badly. |
+| `PRX_RAWSYS` | Colon list of guest paths or names of programs that make raw syscalls. One list, merged from the built-in preset `bun:uv:uvx:ruff:mise`, `${XDG_CONFIG_HOME:-~/.config}/prx/rawsys.conf` (one name or path per line, `#` starts a comment), the inherited value and `-e PRX_RAWSYS=...`. `-e PRX_RAWSYS=` (empty) clears the list for that session. On aarch64 these run with svcpatch; otherwise under proot, fully traced, when proot is available. |
+| `PRX_RAWSYS_PRESET` | `0` leaves out the built-in `PRX_RAWSYS` preset. Default `1`. |
+| `PRX_SVCPATCH` | A switch, not a list. `0` turns svcpatch off, so `PRX_RAWSYS` programs go to proot instead. Default `1`. |
 | `PRX_NO_ARGV0` | `1` never passes `--argv0` to the loader (auto-detected for glibc < 2.33). |
 | `PRX_KEEP` | `1` leaves guest processes running after `prx login` exits. |
 | `PEMU_JIT` | `0` disables the pemu JIT (pass with `-e PEMU_JIT=0`). |
 | `CC` | C compiler used to build the shim. |
+
+Desktop integration knobs (`PRX_OPEN_AUTO`, `PRX_OPEN_SOCK_DIR`) are described in [Desktop integration](#desktop-integration-optional).
+
+Debugging: `PRX_SVCPATCH_DEBUG`, `--trace`.
+
+Variables prx passes to the shim internally are listed in prx(1).
 
 ## Layout
 
@@ -179,7 +191,8 @@ If a prx-open daemon socket exists, `prx login` binds its directory into the gue
 ### Unreleased
 
 - **Added:** proot escape: with a proot that takes `--prx-escape` (`proot-prx`), dynamic programs started under the proot fallback run natively again; `PRX_PROOT_ESCAPE=0` disables it. `PRX_PROOT` auto-detection tries `proot-prx` before `proot`.
-- **Added:** svcpatch: on aarch64, dynamic programs listed in `PRX_SVCPATCH` (preset `bun`, `uv`, `uvx`, `ruff`, `mise`) have their raw `svc #0` sites patched to traps that the shim handles in-process, instead of running under proot. Measured about 1.5–2.8× faster than proot. `PRX_SVCPATCH_DEBUG=1` prints diagnostics.
+- **Added:** svcpatch: on aarch64, dynamic programs named in `PRX_RAWSYS` (preset `bun`, `uv`, `uvx`, `ruff`, `mise`, plus `rawsys.conf`) have their raw `svc #0` sites patched to traps that the shim handles in-process, instead of running under proot. Measured about 1.5–2.8× faster than proot. `PRX_SVCPATCH_DEBUG=1` prints diagnostics.
+- **Changed:** the raw-syscall program lists were renamed and reduced. `PRX_SVCPATCH` as a list is now `PRX_RAWSYS`; `PRX_SVCPATCH` is an on/off switch (`0` sends `PRX_RAWSYS` programs to proot); `PRX_SVCPATCH_PRESET` is now `PRX_RAWSYS_PRESET`; `svcpatch.conf` is now `rawsys.conf`; `PRX_PROOT_FORCE` has no preset and no `proot-force.conf`; `PRX_PROOT_PRESET` is removed; the precedence is now `PRX_PROOT_SKIP` > `PRX_PROOT_FORCE` > `PRX_RAWSYS`. No compatibility aliases: the old names have no effect.
 
 ### 1.0.1
 

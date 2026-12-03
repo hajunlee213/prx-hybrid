@@ -29,7 +29,7 @@ static int is_esc(const char*e) {
     return strncmp(e, "PRX_ESC_", 8) == 0;
 }
 static int is_ours(const char*e) {
-    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_TRACE") || envmatch(e, "PRX_SESSION") || envmatch(e, "PRX_PROOT") || envmatch(e, "PRX_PROOT_TMP") || envmatch(e, "PRX_PROOT_FORCE") || envmatch(e, "PRX_PROOT_SKIP") || envmatch(e, "PRX_PROOT_FLAGS") || envmatch(e, "PRX_PROOT_NODEREF") || envmatch(e, "PRX_PROOT_ESCAPE") || envmatch(e, "PRX_SVCPATCH") || envmatch(e, "PRX_SVCPATCH_DEBUG") || is_esc(e);
+    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_TRACE") || envmatch(e, "PRX_SESSION") || envmatch(e, "PRX_PROOT") || envmatch(e, "PRX_PROOT_TMP") || envmatch(e, "PRX_PROOT_FORCE") || envmatch(e, "PRX_PROOT_SKIP") || envmatch(e, "PRX_PROOT_FLAGS") || envmatch(e, "PRX_PROOT_NODEREF") || envmatch(e, "PRX_PROOT_ESCAPE") || envmatch(e, "PRX_RAWSYS") || envmatch(e, "PRX_SVCPATCH") || envmatch(e, "PRX_SVCPATCH_DEBUG") || is_esc(e);
 }
 #if defined(__i386__)
 /* ELF32 (the only class an i386 guest can run) */
@@ -215,6 +215,11 @@ static int eff_escape(char*const envp[]) {
     const char*v = env_get(envp, "PRX_PROOT_ESCAPE");
     return v ? v[0] == '1' : g_proot_escape;
 }
+/* PRX_SVCPATCH is a switch: only the value 0 turns svcpatch off; the environment's value wins, else the shim's */
+static int eff_svc_on(char*const envp[]) {
+    const char*v = env_get(envp, "PRX_SVCPATCH");
+    return v ? !(v[0] == '0' && v[1] == 0) : g_svc_enabled;
+}
 static int proot_list_match(const char*list, const char*gp, const char*h);
 static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_exe) {
     int n = 0;
@@ -258,21 +263,19 @@ static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_ex
             const char*ep = eff_proot_val(envp);
             const char*ef = eff_str_val(envp, "PRX_PROOT_FORCE", g_proot_force);
             const char*es = eff_str_val(envp, "PRX_PROOT_SKIP", g_proot_skip);
+            const char*rs = eff_str_val(envp, "PRX_RAWSYS", g_rawsys);
             if (ep[0]) ne[k++] = acat(a, "PRX_PROOT=", ep);
             if (ep[0] && eff_escape(envp)) ne[k++] = acat(a, "PRX_PROOT_ESCAPE=", "1");
             if (g_proot_tmp[0]) ne[k++] = acat(a, "PRX_PROOT_TMP=", g_proot_tmp);
             if (g_proot_noderef) ne[k++] = acat(a, "PRX_PROOT_NODEREF=", "1");
             if (ef[0]) ne[k++] = acat(a, "PRX_PROOT_FORCE=", ef);
             if (es[0]) ne[k++] = acat(a, "PRX_PROOT_SKIP=", es);
+            /* passed whenever set, also without svcpatch: a child on a non-aarch64 build still demotes RAWSYS programs to proot */
+            if (rs[0]) ne[k++] = acat(a, "PRX_RAWSYS=", rs);
+            if (!eff_svc_on(envp)) ne[k++] = acat(a, "PRX_SVCPATCH=", "0");
             if (g_proot_flags[0]) ne[k++] = acat(a, "PRX_PROOT_FLAGS=", g_proot_flags);
         }
-        if (SVC_OK) {
-            const char*sv = eff_str_val(envp, "PRX_SVCPATCH", g_svcpatch);
-            /* PRX_PROOT_SKIP wins over PRX_SVCPATCH: a skipped program is plain shim mode, never patched */
-            if (cur_exe && proot_list_match(eff_str_val(envp, "PRX_PROOT_SKIP", g_proot_skip), cur_exe, NULL)) sv = "";
-            if (sv[0]) ne[k++] = acat(a, "PRX_SVCPATCH=", sv);
-            if (g_svc_dbg) ne[k++] = acat(a, "PRX_SVCPATCH_DEBUG=", g_svc_dbg >= 2 ? "2" : "1");
-        }
+        if (SVC_OK && g_svc_dbg) ne[k++] = acat(a, "PRX_SVCPATCH_DEBUG=", g_svc_dbg >= 2 ? "2" : "1");
         int has = 0;
         for (int i = 0; i<n; i++) if (envmatch(envp[i], "GLIBC_TUNABLES")) has = 1;
         if (!has && SECCOMP_ON()) ne[k++] = acat(a, "GLIBC_TUNABLES=", "glibc.pthread.rseq=0");
@@ -474,6 +477,11 @@ static int proot_list_match(const char*list, const char*gp, const char*h) {
         if (gp_real && strcmp(gp_real, gp) != 0 && proot_list_match_one(list, gp_real)) return 1;
     }
     return 0;
+}
+/* svcpatch predicate, shared by prep_exec (parent) and svc_setup (child, svcpatch.h): this dynamic program runs
+   through the loader with the shim and its raw svc sites patched. SKIP and FORCE win over RAWSYS. */
+static int svc_wanted(const char*skip, const char*force, const char*rawsys, int svc_on, int have, const char*gp, const char*h) {
+    return SVC_OK && have && !g_qemu[0] && svc_on && !proot_list_match(skip, gp, h) && !proot_list_match(force, gp, h) && proot_list_match(rawsys, gp, h);
 }
 static int val_has_root(const char*v) {
     if (!g_rl || !v) return 0;
@@ -880,7 +888,8 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
     const char*eff_proot = eff_proot_val(envp);
     const char*eff_force = eff_str_val(envp, "PRX_PROOT_FORCE", g_proot_force);
     const char*eff_skip = eff_str_val(envp, "PRX_PROOT_SKIP", g_proot_skip);
-    const char*eff_svc = eff_str_val(envp, "PRX_SVCPATCH", g_svcpatch);
+    const char*eff_rawsys = eff_str_val(envp, "PRX_RAWSYS", g_rawsys);
+    int eff_svc = eff_svc_on(envp);
     int proot_active = (eff_proot[0] && !g_qemu[0] && !proot_list_match(eff_skip, gp, NULL));
     for (int depth = 0; depth<6; depth++) {
         char*hb = am(a, PM);
@@ -1015,10 +1024,11 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
                 continue;
             }
         }
-        /* PRX_SVCPATCH wins over PRX_PROOT_FORCE: a matching dynamic program is not traced; it goes through the
-           loader with the shim, which patches its svc sites in-process (svcpatch.h). Static targets are unchanged. */
-        int svp = SVC_OK && have && !g_qemu[0] && proot_list_match(eff_svc, gp, h);
-        if (proot_active && (!have || (!svp && (is_go || proot_list_match(eff_force, gp, h))))) {
+        /* precedence SKIP > FORCE > RAWSYS: a matching dynamic program is not traced; it goes through the loader with
+           the shim, which patches its svc sites in-process (svcpatch.h). Without svcpatch (svc_wanted is false: non-aarch64,
+           PRX_SVCPATCH=0) a RAWSYS program falls back to the full proot trace, like FORCE. Static targets are unchanged. */
+        int svp = svc_wanted(eff_skip, eff_force, eff_rawsys, eff_svc, have, gp, h);
+        if (proot_active && (!have || (!svp && (is_go || proot_list_match(eff_force, gp, h) || proot_list_match(eff_rawsys, gp, h))))) {
             exec_cred_prepare(h);
             const char*guest_ldlp = extract_guest_ldlp(a, envp);
             /* only static targets escape: a dynamic one is here because it is forced or Go, and stays traced */

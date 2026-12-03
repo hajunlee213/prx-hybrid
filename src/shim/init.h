@@ -32,13 +32,12 @@ static void copyval(char*dst, size_t cap, const char*src) {
     memcpy(dst, src, n);
     dst[n] = 0;
 }
-/* svcpatch.h: SVC_OK is the aarch64 build only; PRX_SVCPATCH is the list of programs to patch in-process */
+/* svcpatch.h: SVC_OK is the aarch64 build only; PRX_RAWSYS is the list of programs to patch in-process */
 #if defined(__aarch64__)
 #define SVC_OK 1
 #else
 #define SVC_OK 0
 #endif
-static char g_svcpatch[4096];
 static int g_svc_dbg;
 static void svc_setup(void);
 static void prx_early(void);
@@ -53,7 +52,8 @@ static void prx_do_init(char**envp) {
     g_proot_flags[0] = 0;
     g_proot_noderef = 0;
     g_proot_escape = 0;
-    g_svcpatch[0] = 0;
+    g_rawsys[0] = 0;
+    g_svc_enabled = 1;
     g_svc_dbg = 0;
     for (char**e = envp; e && *e; e++) {
         const char*s = *e;
@@ -83,7 +83,8 @@ static void prx_do_init(char**envp) {
         else if (envmatch(s, "PRX_PROOT_FLAGS")) copyval(g_proot_flags, sizeof g_proot_flags, s+16);
         else if (envmatch(s, "PRX_PROOT_NODEREF")) g_proot_noderef = (s[18] == '1');
         else if (envmatch(s, "PRX_PROOT_ESCAPE")) g_proot_escape = (s[17] == '1');
-        else if (envmatch(s, "PRX_SVCPATCH")) copyval(g_svcpatch, sizeof g_svcpatch, s+13);
+        else if (envmatch(s, "PRX_RAWSYS")) copyval(g_rawsys, sizeof g_rawsys, s+11);
+        else if (envmatch(s, "PRX_SVCPATCH")) g_svc_enabled = !(s[13] == '0' && s[14] == 0);
         else if (envmatch(s, "PRX_SVCPATCH_DEBUG")) g_svc_dbg = (s[19] == '2') ? 2 : (s[19] == '1');
     }
     g_rl = strlen(g_root);

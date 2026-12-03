@@ -2,7 +2,7 @@
 
 This page records how prx's fallback design came about: the problem, the options that were considered, what was built, and what was measured. It is a decision record for developers working on this repository. For the user-facing routing summary, see the README and `man prx.1`.
 
-Commit hashes refer to this repository. The status described here is the code at `bc4ed38` (svcpatch) on top of `73e02cc` (proot escape).
+Commit hashes refer to this repository. The history sections describe the code at `bc4ed38` (svcpatch) on top of `73e02cc` (proot escape). Section 7 describes the current routing, after the identity cleanup (W2).
 
 ## 1. Identity
 
@@ -144,7 +144,9 @@ Two ways to fix this were considered:
 
 The second was chosen.
 
-**How.** It runs only on aarch64, and only for programs whose name matches `PRX_SVCPATCH`. The preset is `bun:uv:uvx:ruff:mise`, and the list can be extended with `svcpatch.conf` or `-e`.
+**How.** It runs only on aarch64, and only for programs whose name is in the tool list. At `bc4ed38` the list was `PRX_SVCPATCH`, extended with `svcpatch.conf` or `-e`.
+
+After the identity cleanup (W2), the tool list is `PRX_RAWSYS`: one list for svcpatch with proot as the fallback; `PRX_SVCPATCH` is an on/off switch. The preset is `bun:uv:uvx:ruff:mise`, and the list can be extended with `rawsys.conf` or `-e`.
 
 1. At startup, the constructor scans executable sections (or executable `PT_LOAD` segments if there are no section headers) for `svc #0`, encoded as `0xd4000001`.
 2. A site is left alone if its syscall number is known statically (a `mov x8` or `w8` with an immediate shortly before it) and is not a path call. This keeps the cost near zero for non-path code. Path calls, and sites whose number is unknown, are patched to `brk #0x5052`.
@@ -178,12 +180,13 @@ The commit message puts svcpatch at 1.5-2.8 times faster than proot. In the prot
 
 ## 7. Current routing and principles
 
-Routing at `bc4ed38` and `73e02cc`. Priority: `PRX_PROOT_SKIP` > `PRX_SVCPATCH` > `PRX_PROOT_FORCE`.
+Routing after the identity cleanup (W2). Priority: `PRX_PROOT_SKIP` > `PRX_PROOT_FORCE` > `PRX_RAWSYS`. Before W2 the order was `PRX_PROOT_SKIP` > `PRX_SVCPATCH` > `PRX_PROOT_FORCE`, with `PRX_SVCPATCH` as a list.
 
 | Binary | Detected by | Route | Children |
 |---|---|---|---|
 | Dynamic glibc ELF | `PT_INTERP` present | Patched loader + shim (default) | Stay in the shim |
-| Dynamic ELF named in `PRX_SVCPATCH` | Name match, aarch64 only | Shim + svcpatch | Stay in the shim |
+| Dynamic ELF named in `PRX_RAWSYS`, aarch64 | Name match | Shim + svcpatch | Stay in the shim |
+| Dynamic ELF named in `PRX_RAWSYS`, svcpatch unavailable (`PRX_SVCPATCH=0` or not aarch64) | Name match | proot, full trace, if proot is available | Stay traced |
 | Dynamic Go ELF | `is_go_elf()` | proot, full trace (no escape) | Stay traced |
 | Dynamic ELF named in `PRX_PROOT_FORCE` | Name match | proot, full trace | Stay traced |
 | Static ELF (including static Go) | No `PT_INTERP` | `proot-prx --prx-escape` if present, otherwise Termux proot | Dynamic children return to the shim (with proot-prx) |
@@ -194,14 +197,14 @@ Routing at `bc4ed38` and `73e02cc`. Priority: `PRX_PROOT_SKIP` > `PRX_SVCPATCH` 
 
 Notes on the list:
 
-- Each forced-list tool was tested under both the shim and proot. The list keeps tools that the shim handled wrongly. zig and zls were dropped because they are static and are detected anyway. zellij was dropped because proot broke its background sessions while the shim worked. helix and yazi were dropped because they behaved the same under both, and proot is the costlier path.
+- Each tool of the former forced-list preset was tested under both the shim and proot. The list keeps tools that the shim handled wrongly. zig and zls were dropped because they are static and are detected anyway. zellij was dropped because proot broke its background sessions while the shim worked. helix and yazi were dropped because they behaved the same under both, and proot is the costlier path.
 - proot-prx is a formal dependency of this project. The version handshake that checks the escape contract is planned, not implemented.
-- The knob names and the routing code are planned for reorganization. This section describes the current code.
+- The knob names were reorganized in W2 (see section 6). The routing code is planned for reorganization. This section describes the current code.
 
 Principles that guide the design:
 
 1. The default is the shim. A fallback is an exception, and its scope should stay as narrow as possible.
-2. Choose the route from binary properties: ELF type, Go build information, and path calls in the code. Name lists are a stopgap.
+2. Choose the route from binary properties: ELF type, Go build information, and path calls in the code. Name lists are a stopgap. After W2 this applies to one list, `PRX_RAWSYS`; `PRX_PROOT_FORCE` is a user escape hatch for a program that svcpatch handles badly.
 3. Prefer in-process over out-of-process. svcpatch comes before proot, because proot slows down everything below it.
 4. Desktop integration, such as the `prx-open` bridge for `xdg-open`, is optional and is not part of the routing.
 

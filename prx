@@ -67,14 +67,15 @@ Environment:
   PRX_PROOT_ESCAPE=0|1
                     1 = a proot with --prx-escape hands dynamic programs started under it
                     back to the shim (default 1; 0 = the whole tree stays under proot)
-  PRX_PROOT_FORCE=L Colon-separated guest paths/names forced to run via proot
-  PRX_PROOT_PRESET=0|1
-                    1 = merge built-in inline-syscall preset and proot-force.conf (default 1)
+  PRX_RAWSYS=L      Colon-separated guest paths/names that make raw syscalls the shim must
+                    translate. Built-in preset bun:uv:uvx:ruff:mise, plus rawsys.conf. Run
+                    natively via svcpatch when it is on, else traced under proot
+  PRX_RAWSYS_PRESET=0|1
+                    0 = leave out the built-in PRX_RAWSYS preset (default 1)
+  PRX_SVCPATCH=0|1  0 = svcpatch off: PRX_RAWSYS tools go to proot instead (default 1)
+  PRX_PROOT_FORCE=L Colon-separated guest paths/names run under proot (full trace).
+                    Your list only: no preset and no conf file
   PRX_PROOT_SKIP=L  Colon-separated guest paths/names excluded from proot fallback
-  PRX_SVCPATCH=L    Colon-separated guest paths/names whose own raw svc calls are patched
-                    so the shim translates them (native, no proot; wins over PRX_PROOT_FORCE)
-  PRX_SVCPATCH_PRESET=0|1
-                    1 = merge built-in svcpatch preset and svcpatch.conf (default 1)
   PRX_SVCPATCH_DEBUG=1
                     Print svcpatch scan statistics and the trap log to stderr
   PRX_OPEN_AUTO=0|1 1 = auto-bind host prx-open socket dir when present (default 1)
@@ -776,6 +777,45 @@ esac
 done
 printf '%s' "$cur"
 }
+# prx_merge_list VAR PRESET CONF OUT: append VAR=LIST to the array OUT (name). LIST merges, in order:
+# PRESET (may be empty), the entries of CONF (may be empty or missing; '#' comments, blank lines
+# skipped), the inherited $VAR, then this login's -e VAR=... options. Those -e options are taken out
+# of the caller's extra_envs. -e VAR= (empty) is an explicit clear for this session: only VAR= is
+# appended. Nothing is appended when the list ends up empty.
+prx_merge_list() {
+local var="$1" preset="$2" conf="$3"
+local -n _out="$4" _envs=extra_envs
+local list="" given=0 val="" item line
+local -a kept=()
+if [ "${#_envs[@]}" -gt 0 ]; then
+for item in "${_envs[@]}"; do
+case "$item" in
+"$var="*) given=1; val="${item#"$var="}" ;;
+*) kept+=("$item") ;;
+esac
+done
+fi
+if [ "${#kept[@]}" -gt 0 ]; then _envs=("${kept[@]}"); else _envs=(); fi
+if [ "$given" = 1 ] && [ -z "$val" ]; then
+_out+=("$var=")
+return 0
+fi
+if [ -n "$preset" ]; then list="$(prx_colon_add "$list" "$preset")"; fi
+if [ -n "$conf" ] && [ -r "$conf" ]; then
+while IFS= read -r line || [ -n "$line" ]; do
+line="${line%%$'\r'}"
+line="${line%%#*}"
+line="${line#"${line%%[![:space:]]*}"}"
+line="${line%"${line##*[![:space:]]}"}"
+[ -n "$line" ] || continue
+list="$(prx_colon_add "$list" "$line")"
+done < "$conf"
+fi
+if [ -n "${!var:-}" ]; then list="$(prx_colon_add "$list" "${!var}")"; fi
+if [ "$given" = 1 ]; then list="$(prx_colon_add "$list" "$val")"; fi
+if [ -n "$list" ]; then _out+=("$var=$list"); fi
+return 0
+}
 cmd_login() {
 [ $# -ge 1 ] || { usage; exit 1; }
 local name="$1"; shift
@@ -1133,98 +1173,33 @@ if tzf="$(rpath "$R" /etc/localtime 2>/dev/null)" && [ -f "$tzf" ]; then tz_envs
 local -a proot_envs=()
 # native (non-QEMU) sessions always give the shim a host-writable temp dir, with or without proot
 if [ -z "$QEMU" ]; then proot_envs+=(PRX_PROOT_TMP="$proot_tmp"); fi
-if [ -n "$proot_bin" ]; then
-local proot_force="" pforce_given=0 pforce_val="" fenv
-local -a kept_envs=()
-# -e PRX_PROOT_FORCE=LIST is merged below into one value instead of being passed as is (last -e wins)
-for fenv in ${extra_envs[@]+"${extra_envs[@]}"}; do
-case "$fenv" in
-PRX_PROOT_FORCE=*) pforce_given=1; pforce_val="${fenv#PRX_PROOT_FORCE=}" ;;
-*) kept_envs+=("$fenv") ;;
-esac
-done
-extra_envs=(${kept_envs[@]+"${kept_envs[@]}"})
-if [ "$pforce_given" = 1 ] && [ -z "$pforce_val" ]; then
-# -e PRX_PROOT_FORCE= : explicit clear for this session (no preset, no proot-force.conf, no inherited value)
-proot_envs+=(PRX_PROOT_FORCE=)
-else
-if [ "${PRX_PROOT_PRESET:-1}" != 0 ]; then
+# Raw-syscall lists, computed with or without proot and in QEMU sessions too (the shim decides by
+# arch and QEMU). -e PRX_PROOT_FORCE=... and -e PRX_RAWSYS=... are merged here, not passed as is.
+# PRX_PROOT_FORCE: the user's own list only (no preset, no conf file). PRX_RAWSYS: the built-in
+# preset (off with PRX_RAWSYS_PRESET=0) plus rawsys.conf, then the inherited value and -e.
+local -a list_envs=()
+prx_merge_list PRX_PROOT_FORCE "" "" list_envs
+local rawsys_preset="" rawsys_conf="${XDG_CONFIG_HOME:-$HOME/.config}/prx/rawsys.conf"
 # dynamic builds that issue inline svc calls the shim cannot see (Zig: bun; Rust/rustix linux_raw:
 # the rest). Tested 2026-11-30 with the official aarch64 releases and PRX_PROOT_SKIP=<name>: bun fails
 # to open guest absolute paths, and uv, ruff and mise fail to persist temp files (ENOENT). zig and zls
 # are static, so the static check already sends them to proot. yazi, hx/helix and zellij worked on the
 # shim and were dropped (zellij background sessions fail under proot).
-proot_force="$(prx_colon_add "$proot_force" "bun:uv:uvx:ruff:mise")"
-fi
-local pconf="${XDG_CONFIG_HOME:-$HOME/.config}/prx/proot-force.conf"
-if [ -r "$pconf" ]; then
-local pline
-while IFS= read -r pline || [ -n "$pline" ]; do
-pline="${pline%%$'\r'}"
-pline="${pline%%#*}"
-pline="${pline#"${pline%%[![:space:]]*}"}"
-pline="${pline%"${pline##*[![:space:]]}"}"
-[ -n "$pline" ] || continue
-proot_force="$(prx_colon_add "$proot_force" "$pline")"
-done < "$pconf"
-fi
-if [ -n "${PRX_PROOT_FORCE:-}" ]; then
-proot_force="$(prx_colon_add "$proot_force" "$PRX_PROOT_FORCE")"
-fi
-if [ "$pforce_given" = 1 ]; then
-proot_force="$(prx_colon_add "$proot_force" "$pforce_val")"
-fi
-[ -n "$proot_force" ] && proot_envs+=(PRX_PROOT_FORCE="$proot_force")
-fi
+if [ "${PRX_RAWSYS_PRESET:-1}" != 0 ]; then rawsys_preset="bun:uv:uvx:ruff:mise"; fi
+prx_merge_list PRX_RAWSYS "$rawsys_preset" "$rawsys_conf" list_envs
+if [ -n "$proot_bin" ]; then
 proot_envs+=(PRX_PROOT="$proot_bin")
 if [ "$proot_escape" = 1 ] && [ "${PRX_PROOT_ESCAPE:-1}" != 0 ]; then proot_envs+=(PRX_PROOT_ESCAPE=1); fi
 [ "$proot_noderef" = 1 ] && proot_envs+=(PRX_PROOT_NODEREF=1)
 [ -n "$proot_flags" ] && proot_envs+=(PRX_PROOT_FLAGS="$proot_flags")
+fi
+# PRX_PROOT_SKIP also keeps a program out of svcpatch, so it is passed with or without proot
 [ -n "${PRX_PROOT_SKIP:-}" ] && proot_envs+=(PRX_PROOT_SKIP="$PRX_PROOT_SKIP")
-fi
-# PRX_SVCPATCH: dynamic programs whose raw svc sites the shim patches. It runs natively (no proot),
-# so it applies with or without proot fallback. Merged like PRX_PROOT_FORCE; -e PRX_SVCPATCH= clears it.
-# Not passed to QEMU sessions (the patch is for aarch64 svc instructions of the native shim).
+# PRX_SVCPATCH is a switch, not a list: 0 turns svcpatch off (the PRX_RAWSYS tools then go to proot).
+# It is not intercepted, so -e PRX_SVCPATCH=... passes through as typed and, being later, wins.
 local -a svc_envs=()
-if [ -z "$QEMU" ]; then
-local svc_list="" svc_given=0 svc_val="" svcenv
-local -a svc_kept=()
-for svcenv in ${extra_envs[@]+"${extra_envs[@]}"}; do
-case "$svcenv" in
-PRX_SVCPATCH=*) svc_given=1; svc_val="${svcenv#PRX_SVCPATCH=}" ;;
-*) svc_kept+=("$svcenv") ;;
-esac
-done
-extra_envs=(${svc_kept[@]+"${svc_kept[@]}"})
-if [ "$svc_given" = 1 ] && [ -z "$svc_val" ]; then
-# -e PRX_SVCPATCH= : explicit clear for this session (no preset, no svcpatch.conf, no inherited value)
-svc_envs+=(PRX_SVCPATCH=)
-else
-if [ "${PRX_SVCPATCH_PRESET:-1}" != 0 ]; then
-svc_list="$(prx_colon_add "$svc_list" "bun:uv:uvx:ruff:mise")"
-fi
-local sconf="${XDG_CONFIG_HOME:-$HOME/.config}/prx/svcpatch.conf"
-if [ -r "$sconf" ]; then
-local sline
-while IFS= read -r sline || [ -n "$sline" ]; do
-sline="${sline%%$'\r'}"
-sline="${sline%%#*}"
-sline="${sline#"${sline%%[![:space:]]*}"}"
-sline="${sline%"${sline##*[![:space:]]}"}"
-[ -n "$sline" ] || continue
-svc_list="$(prx_colon_add "$svc_list" "$sline")"
-done < "$sconf"
-fi
-if [ -n "${PRX_SVCPATCH:-}" ]; then
-svc_list="$(prx_colon_add "$svc_list" "$PRX_SVCPATCH")"
-fi
-if [ "$svc_given" = 1 ]; then
-svc_list="$(prx_colon_add "$svc_list" "$svc_val")"
-fi
-[ -n "$svc_list" ] && svc_envs+=(PRX_SVCPATCH="$svc_list")
-fi
+if [ "${PRX_SVCPATCH:-}" = 0 ]; then svc_envs+=(PRX_SVCPATCH=0); fi
 [ -n "${PRX_SVCPATCH_DEBUG:-}" ] && svc_envs+=(PRX_SVCPATCH_DEBUG="$PRX_SVCPATCH_DEBUG")
-fi
 local rfd="" wfd="" watcher=""
 if [ "${PRX_KEEP:-0}" != 1 ]; then
 local rwfd="" fifo="" d
@@ -1288,6 +1263,7 @@ PRX_SECCOMP="$seccomp" GLIBC_TUNABLES="$tun"
 ${ldenv[@]+"${ldenv[@]}"}
 ${term_envs[@]+"${term_envs[@]}"}
 ${tz_envs[@]+"${tz_envs[@]}"}
+${list_envs[@]+"${list_envs[@]}"}
 ${proot_envs[@]+"${proot_envs[@]}"}
 ${svc_envs[@]+"${svc_envs[@]}"}
 ${extra_envs[@]+"${extra_envs[@]}"}
