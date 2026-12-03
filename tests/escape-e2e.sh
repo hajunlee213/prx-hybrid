@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # escape-e2e.sh - end-to-end checks of the proot --prx-escape path through an installed prx.
-# Needs an installed prx, a glibc rootfs (default: debian), clang and a proot with --prx-escape
-# (proot-prx from the prx-escape proot fork). Skips when any of them is missing.
+# Needs an installed prx, a glibc rootfs (default: debian), clang and a proot-prx that answers
+# `--prx-escape-version` with the current escape contract (1, PRX_ESC_CONTRACT in prx). PRX_PROOT picks
+# the proot (default: proot-prx in PATH). Skips when any of them is missing, and also when the found
+# proot reports another contract version (rebuild proot-prx from proot-fork).
 set -u
 PRX="${PRX:-$HOME/.local/bin/prx}"
 NAME="${PRX_E2E_ROOTFS:-debian}"
@@ -16,6 +18,8 @@ skip() { echo "skip - $1"; exit 0; }
 [ -d "$ROOT/usr/bin" ] || skip "no rootfs $ROOT"
 p="${PRX_PROOT:-$(command -v proot-prx || true)}"
 [ -n "$p" ] && "$p" --help 2>&1 | grep -q -- --prx-escape || skip "no proot with --prx-escape"
+got="$("$p" --prx-escape-version 2>/dev/null </dev/null | head -n 1 || true)"
+[ "$got" = 1 ] || skip "proot at $p answers --prx-escape-version with '${got:-nothing}', this test needs contract 1 (rebuild proot-prx)"
 command -v clang >/dev/null || skip "no clang"
 [ "$(uname -m)" = aarch64 ] || skip "--prx-escape is aarch64 only"
 

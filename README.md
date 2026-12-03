@@ -39,7 +39,8 @@ For the design history, see [docs/design.md](docs/design.md).
 - `bash` 4.3+, `coreutils`, `tar`, `findutils`, `sed`, `grep`.
 - `gcc` or `clang` (compiles the shim).
 - `proot-prx`: the supported fallback for static programs (see [proot fallback](#proot-fallback)). Build the [prx-escape fork of PRoot](https://github.com/hajunlee213/proot-fork) (branch `prx-escape`) and install the binary as `proot-prx` in `PATH`.
-  - Upstream `proot` also works, in a degraded mode: static programs and everything they start stay fully traced under ptrace, which is slower.
+  - prx checks the build with `proot-prx --prx-escape-version`, which must print the escape contract prx expects (`1`). Any other answer turns the escape off with a warning. Rebuild `proot-prx` after updating prx or proot-fork.
+  - Upstream `proot` also works, in a degraded mode: static programs and everything they start stay fully traced under ptrace, which is slower. prx warns about it once per `prx login`; `PRX_PROOT_ESCAPE=0` silences the warning.
   - Without any proot, static programs run on the host without path translation.
 - Optional:
   - `curl`: install from a URL.
@@ -165,7 +166,7 @@ A small user-mode emulator that can stand in for `qemu-user` when running a root
 
 A static or Go binary bypasses the shim (no libc to preload, or raw syscalls), so `prx` runs it under [proot](https://github.com/termux/proot). Everything that process starts stays under proot's ptrace, which costs a lot on file-heavy or exec-heavy work.
 
-With `proot-prx`, a proot build that accepts `--prx-escape`, a dynamically linked program started under proot is handed back to the shim and runs natively. Only static and Go programs stay traced. The escape is on when proot's `--help` offers `--prx-escape`; `PRX_PROOT_ESCAPE=0` turns it off. Upstream and Termux proot keep the whole tree under ptrace.
+With `proot-prx`, a proot build that accepts `--prx-escape`, a dynamically linked program started under proot is handed back to the shim and runs natively. Only static and Go programs stay traced. The escape is on when proot's `--help` offers `--prx-escape`, `proot --prx-escape-version` answers the contract prx expects (`1`), and `PRX_PROOT_ESCAPE` is not `0`. On a mismatch, or a proot with `--prx-escape` but no version answer, the escape stays off and prx warns once per login. `PRX_PROOT_ESCAPE=0` turns it off. Upstream and Termux proot keep the whole tree under ptrace.
 
 ## Desktop integration (optional)
 
@@ -192,6 +193,7 @@ If a prx-open daemon socket exists, `prx login` binds its directory into the gue
 ### Unreleased
 
 - **Added:** proot escape: with a proot that takes `--prx-escape` (`proot-prx`), dynamic programs started under the proot fallback run natively again; `PRX_PROOT_ESCAPE=0` disables it. `PRX_PROOT` auto-detection tries `proot-prx` before `proot`.
+- **Added:** proot escape handshake: prx asks `proot --prx-escape-version` and turns the escape on only for contract `1`. A mismatch or a missing answer turns it off with a warning; a proot without `--prx-escape` (upstream or Termux proot) gets a "not proot-prx" warning. `PRX_PROOT_ESCAPE=0` skips the query and the warnings.
 - **Added:** svcpatch: on aarch64, dynamic programs named in `PRX_RAWSYS` (preset `bun`, `uv`, `uvx`, `ruff`, `mise`, plus `rawsys.conf`) have their raw `svc #0` sites patched to traps that the shim handles in-process, instead of running under proot. Measured about 1.5–2.8× faster than proot. `PRX_SVCPATCH_DEBUG=1` prints diagnostics.
 - **Changed:** the raw-syscall program lists were renamed and reduced. `PRX_SVCPATCH` as a list is now `PRX_RAWSYS`; `PRX_SVCPATCH` is an on/off switch (`0` sends `PRX_RAWSYS` programs to proot); `PRX_SVCPATCH_PRESET` is now `PRX_RAWSYS_PRESET`; `svcpatch.conf` is now `rawsys.conf`; `PRX_PROOT_FORCE` has no preset and no `proot-force.conf`; `PRX_PROOT_PRESET` is removed; the precedence is now `PRX_PROOT_SKIP` > `PRX_PROOT_FORCE` > `PRX_RAWSYS`. No compatibility aliases: the old names have no effect.
 

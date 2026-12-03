@@ -157,16 +157,20 @@ binaries, or \fB0\fR to disable fallback (default: auto-detected from PATH,
 \fBproot-prx\fR, the prx-escape fork of PRoot (source:
 https://github.com/hajunlee213/proot-fork, branch \fBprx-escape\fR), is the
 supported fallback. Upstream \fBproot\fR works in a degraded mode: static
-programs and everything they start stay fully traced, which is slower. Without
-any proot, static programs run on the host without path translation.
+programs and everything they start stay fully traced, which is slower; prx
+warns about it once per login. Without any proot, static programs run on the
+host without path translation.
 .TP
 .B PRX_PROOT_ESCAPE
 Set to 0 to turn off the proot escape (default 1). The escape is used only when
 the proot binary offers \fB\-\-prx\-escape\fR in its \fB\-\-help\fR text, as the
-\fBproot-prx\fR build does. A static target then runs under proot with the
-flag, and a dynamically linked program that proot starts is handed back to the
-shim and runs natively, outside ptrace. Upstream and Termux proot keep the whole
-tree under ptrace.
+\fBproot-prx\fR build does, and \fBproot\-prx \-\-prx\-escape\-version\fR prints
+the escape contract prx expects (1). A static target then runs under proot with
+the flag, and a dynamically linked program that proot starts is handed back to
+the shim and runs natively, outside ptrace. On a version mismatch, or no
+answer, the escape stays off and prx warns; rebuild \fBproot-prx\fR after
+updating either side. Setting 0 skips the version query and the warnings.
+Upstream and Termux proot keep the whole tree under ptrace.
 .TP
 .B PRX_PROOT_SKIP
 Colon-separated list of guest paths or basenames excluded from \fBproot\fR

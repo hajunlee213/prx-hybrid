@@ -2,6 +2,9 @@
 # prx - user-space container and path-translation engine
 # SPDX-License-Identifier: Apache-2.0
 PRX_VERSION=1.0.1
+# Escape contract version: the answer prx expects from `proot-prx --prx-escape-version`. Bump it
+# together with PRX_ESCAPE_CONTRACT in proot-fork. A mismatch turns the escape off, with a warning.
+PRX_ESC_CONTRACT=1
 set -eu
 # Data directory: $PRX_HOME if set; else the XDG location.
 PRX_HOME="${PRX_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/prx}"
@@ -1025,8 +1028,22 @@ case "$proot_help" in *--kill-on-exit*) proot_flags="${proot_flags:+$proot_flags
 case "$proot_help" in *--sysvipc*)      proot_flags="${proot_flags:+$proot_flags }--sysvipc" ;; esac
 # Termux proot accepts a trailing '!' on a -b guest path (no dereference); upstream proot takes it literally
 case "$proot_help" in *guest_location!*|*'! character'*) proot_noderef=1 ;; esac
-# --prx-escape: static-target execs may hand dynamic children back to the shim (see PRX_PROOT_ESCAPE)
-case "$proot_help" in *--prx-escape*) proot_escape=1 ;; esac
+# --prx-escape: static-target execs may hand dynamic children back to the shim (see PRX_PROOT_ESCAPE).
+# The escape is on only when proot answers --prx-escape-version with PRX_ESC_CONTRACT.
+if [ "${PRX_PROOT_ESCAPE:-1}" != 0 ]; then
+case "$proot_help" in
+*--prx-escape*)
+  proot_esc_got="$("$proot_bin" --prx-escape-version 2>/dev/null </dev/null | head -n 1 || true)"
+  if [ "$proot_esc_got" = "$PRX_ESC_CONTRACT" ]; then
+    proot_escape=1
+  else
+    [ -n "$proot_esc_got" ] || proot_esc_got=none
+    warn "proot at $proot_bin speaks escape contract $proot_esc_got, prx expects $PRX_ESC_CONTRACT: escape off, static programs and their children stay fully traced. Rebuild proot-prx (see README)."
+  fi ;;
+*)
+  warn "proot at $proot_bin is not proot-prx: static programs and their children stay fully traced (slower). Install proot-prx, or set PRX_PROOT_ESCAPE=0 to silence this." ;;
+esac
+fi
 fi
 proot_tmp="${PROOT_TMP_DIR:-${TMPDIR:-${PREFIX:+$PREFIX/tmp}}}"
 [ -n "$proot_tmp" ] || proot_tmp="/tmp"

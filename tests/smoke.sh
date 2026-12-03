@@ -19,7 +19,7 @@ export HOME="$T/home"
 unset PRX_HOME XDG_DATA_HOME
 # hermetic: never read the caller's rawsys.conf or inherit prx knobs from the caller's shell
 export XDG_CONFIG_HOME="$T/xdg"
-unset PRX_KEEP PRX_QEMU PRX_PROOT PRX_PROOT_FORCE PRX_PROOT_SKIP PROOT_TMP_DIR
+unset PRX_KEEP PRX_QEMU PRX_PROOT PRX_PROOT_FORCE PRX_PROOT_SKIP PROOT_TMP_DIR PRX_PROOT_ESCAPE
 unset PRX_RAWSYS PRX_RAWSYS_PRESET PRX_SVCPATCH PRX_SVCPATCH_DEBUG
 pass=0
 ok()   { pass=$((pass+1)); echo "ok   - $1"; }
@@ -529,7 +529,20 @@ if echo "$w" | grep -qxF 'PRX_SVCPATCH_DEBUG=1'; then ok "host PRX_SVCPATCH_DEBU
 
 # proot --prx-escape, prx side (contract 4-2): the flag is passed only when proot's --help offers it,
 # PRX_PROOT_ESCAPE=0 turns it off, and proot-prx in PATH is preferred to proot
-mkmock "$T/mock/proot-esc" "proot 5.4.0 (mock)" "  --prx-escape      hand dynamic programs back to the shim (mock)"
+mkesc() {  # FILE VERSION LOG: stand-in proot-prx. --help advertises --prx-escape; --prx-escape-version
+  # prints VERSION (an old build, with no answer, when empty); every call is appended to LOG
+  local f="$1" ver="$2" log="$3"
+  {
+    printf '#!%s\n' "$SH_BIN"
+    printf 'echo "$*" >> %s\n' "$log"
+    printf '%s\n' 'case "$1" in' '--help) echo "  --prx-escape      hand dynamic programs back to the shim (mock)"; exit 0 ;;'
+    if [ -n "$ver" ]; then printf -- '--prx-escape-version) echo %s; exit 0 ;;\n' "$ver"
+    else printf '%s\n' '--prx-escape-version) exit 1 ;;'; fi
+    printf '%s\n' 'esac' 'exit 0'
+  } > "$f"
+  chmod +x "$f"
+}
+mkesc "$T/mock/proot-esc" 1 "$T/mock/proot-esc.log"
 w="$(nlaunch pn "$T/mock/proot-esc")"
 if echo "$w" | grep -qxF 'PRX_PROOT_ESCAPE=1'; then ok "PRX_PROOT_ESCAPE=1 when proot --help shows --prx-escape"; else fail "PRX_PROOT_ESCAPE=1 when proot --help shows --prx-escape ($w)"; fi
 w="$(PRX_PROOT_ESCAPE=0 nlaunch pn "$T/mock/proot-esc")"
@@ -541,7 +554,7 @@ if echo "$w" | grep -q '^PRX_PROOT_ESCAPE='; then fail "no PRX_PROOT_ESCAPE for 
 w="$(nlaunch pn "$T/mock/proot-esc" --no-proot-fallback)"
 if echo "$w" | grep -q '^PRX_PROOT_ESCAPE='; then fail "--no-proot-fallback sets no escape"; else ok "--no-proot-fallback sets no escape"; fi
 mkdir -p "$T/mock/bin-both" "$T/mock/bin-plain"
-mkmock "$T/mock/bin-both/proot-prx" "proot 5.4.0 (mock)" "  --prx-escape      hand dynamic programs back to the shim (mock)"
+mkesc "$T/mock/bin-both/proot-prx" 1 "$T/mock/bin-both/proot-prx.log"
 mkmock "$T/mock/bin-both/proot" "proot 5.1.107.101 (mock)"
 mkmock "$T/mock/bin-plain/proot" "proot 5.1.107.101 (mock)"
 autow() {  # DIR: launch words of a login whose PRX_PROOT comes from auto-detection, with DIR first in PATH
@@ -553,6 +566,27 @@ if [ -z "$(command -v proot-prx 2>/dev/null || true)" ]; then
   w="$(autow "$T/mock/bin-plain")"
   if echo "$w" | grep -qxF "PRX_PROOT=$T/mock/bin-plain/proot" && ! echo "$w" | grep -q '^PRX_PROOT_ESCAPE='; then ok "proot is the auto-detected fallback (no escape)"; else fail "proot is the auto-detected fallback ($w)"; fi
 fi
+
+# version handshake: prx asks `proot --prx-escape-version` and turns the escape on only for contract 1.
+# Warnings are the stderr lines of a login (the probe runs once per login).
+wprobe() {  # PROOT [ENV=VAL ...]: the stderr of one login, where the proot probe warns
+  local pr="$1"; shift
+  env "$@" PRX_PROOT="$pr" PRX_OPEN_AUTO=0 bash "$PRX" login pn --no-seccomp -- true 2>&1 >/dev/null || true
+}
+mkesc "$T/mock/hs-v1" 1 "$T/mock/hs-v1.log"
+mkesc "$T/mock/hs-v2" 2 "$T/mock/hs-v2.log"
+mkesc "$T/mock/hs-none" "" "$T/mock/hs-none.log"
+w="$(nlaunch pn "$T/mock/hs-v1")"; e="$(wprobe "$T/mock/hs-v1")"
+if echo "$w" | grep -qxF 'PRX_PROOT_ESCAPE=1' && grep -qxF -- --prx-escape-version "$T/mock/hs-v1.log" && ! echo "$e" | grep -q 'prx: warning'; then ok "handshake: contract 1 turns the escape on, no warning"; else fail "handshake: contract 1 ($w | $e)"; fi
+w="$(nlaunch pn "$T/mock/hs-v2")"; e="$(wprobe "$T/mock/hs-v2")"
+if ! echo "$w" | grep -q '^PRX_PROOT_ESCAPE=' && echo "$e" | grep -qF 'speaks escape contract 2, prx expects 1: escape off'; then ok "handshake: contract 2 is off with a mismatch warning"; else fail "handshake: contract 2 ($w | $e)"; fi
+w="$(nlaunch pn "$T/mock/hs-none")"; e="$(wprobe "$T/mock/hs-none")"
+if ! echo "$w" | grep -q '^PRX_PROOT_ESCAPE=' && echo "$e" | grep -qF 'speaks escape contract none, prx expects 1'; then ok "handshake: no version answer is off with a warning saying none"; else fail "handshake: no version answer ($w | $e)"; fi
+e="$(wprobe "$T/mock/proot-plain")"
+if echo "$e" | grep -qF "is not proot-prx: static programs and their children stay fully traced"; then ok "handshake: upstream proot without --prx-escape warns 'not proot-prx'"; else fail "handshake: not proot-prx warning ($e)"; fi
+rm -f "$T/mock/hs-v2.log"
+w="$(PRX_PROOT_ESCAPE=0 nlaunch pn "$T/mock/hs-v2")"; e="$(wprobe "$T/mock/hs-v2" PRX_PROOT_ESCAPE=0)"
+if ! grep -qxF -- --prx-escape-version "$T/mock/hs-v2.log" 2>/dev/null && grep -qxF -- --help "$T/mock/hs-v2.log" && ! echo "$w" | grep -q '^PRX_PROOT_ESCAPE=' && ! echo "$e" | grep -q 'prx: warning'; then ok "PRX_PROOT_ESCAPE=0: no version query, no warning"; else fail "PRX_PROOT_ESCAPE=0: no version query ($(cat "$T/mock/hs-v2.log" 2>/dev/null | tr '\n' ' ') | $e)"; fi
 
 # install must not replace the guest's ldconfig with a stub
 mkdir -p "$T/fsl/etc" "$T/fsl/usr/sbin"
@@ -671,7 +705,7 @@ printf '%s\nint main(void) { return 0; }\n' "$ESC_NOTE" > "$EG/godyn.c"
 "$CCB" -O2 -static -nostdlib -o "$EB/static-go" "$EG/gostatic.c" 2>"$EG/cc.err" || { cat "$EG/cc.err" >&2; fail "escape test: static Go target builds"; }
 "$CCB" -O2 -o "$EB/dyn-go" "$EG/godyn.c" 2>"$EG/cc.err" || { cat "$EG/cc.err" >&2; fail "escape test: dynamic Go target builds"; }
 { printf '#!%s\n' "$(command -v bash)"
-  printf '%s\n' 'case "$1" in --help) echo "  --prx-escape      (mock)"; exit 0 ;; esac'
+  printf '%s\n' 'case "$1" in --help) echo "  --prx-escape      (mock)"; exit 0 ;; --prx-escape-version) echo 1; exit 0 ;; esac'
   printf '%s\n' '{ for a in "$@"; do printf "ARG %s\n" "$a"; done; while IFS= read -r -d "" kv; do printf "ENV %s\n" "$kv"; done < /proc/self/environ; } > DUMPFILE'
   printf '%s\n' 'exit 0'
 } > "$EFAKE"
