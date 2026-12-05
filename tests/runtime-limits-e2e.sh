@@ -62,7 +62,8 @@ fi
 # R2 (XFAIL): proot route. bash is forced under proot; it must be traced, else the check is skipped.
 # Bridge mode: with RL_SUDO_BRIDGE_DIR (dir of a running prx-sudo-daemon) and RL_SUDO_BRIDGE_GUESTBIN (dir holding
 # the sudo wrapper and prx-sudo-client, see contrib/sudo-bridge/README.md), sudo is the bridge wrapper and R2 must
-# PASS (ok/bad, no xfail). Without those variables R2 stays XFAIL.
+# PASS (ok/bad, no xfail). The same holds when the wrapper is installed as the guest's /usr/local/bin/sudo.
+# Otherwise R2 stays XFAIL.
 if ! have sudo; then skipc "R2 proot: no sudo in the guest"
 else
   bridge=0
@@ -77,6 +78,8 @@ else
       bad "R2 bridge: RL_SUDO_BRIDGE_DIR needs a running daemon socket (sudo.sock) and RL_SUDO_BRIDGE_GUESTBIN needs sudo and prx-sudo-client"
       echo "$pass passed, $fail failed, $sk skipped, $xf xfail, $xp xpass"; exit 1
     fi
+  elif grep -q 'prx bridge' "$ROOT/usr/local/bin/sudo" 2>/dev/null; then
+    bridge=1   # bridge installed in the guest (contrib/sudo-bridge): the default socket and PATH apply, R2 must PASS
   fi
   r2='t=; while IFS= read -r l; do case $l in TracerPid:*) t=${l#TracerPid:};; esac; done < /proc/self/status
 t=${t//[[:space:]]/}; echo "TRACER=$t"
