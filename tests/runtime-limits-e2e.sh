@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # runtime-limits-e2e.sh - reproduction checks for the runtime limits of issue #2 (see docs/hajun/plan/prx-runtime-limits-plan-2026-12-03.md).
 # R1 is a regression check that passes today (shim route: sudo sees uid 0). R2-R4 are known failures (XFAIL) that
-# reproduce the missing root on the proot route, the missing System D-Bus and the missing PackageKit.
+# reproduce the missing root on the proot route, the missing System D-Bus and the missing PackageKit. Each one must
+# pass once its fix is present: R2 with the sudo bridge, R3 while the prx11 XFCE stack runs, R4 when the bus runs and
+# the guest routes service activation through prx-dbus-helper (/etc/dbus-1/system-local.conf, plan T3).
 # R3 passes while the prx11 XFCE stack runs: its xfce-session-start starts the System D-Bus (plan T2). The test does
 # not start a bus of its own (it would share /run/dbus with a live stack and could leak a daemon).
 # Optional bridge mode: RL_SUDO_BRIDGE_DIR=<running prx-sudo-daemon dir> and RL_SUDO_BRIDGE_GUESTBIN=<dir with the
@@ -113,17 +115,24 @@ else
   out="$(run --no-root-id -- bash -c "$r3")"; rc=$?
   sock="$(printf '%s\n' "$out" | sed -n 's/^SOCK=//p' | head -n 1)"
   crc="$(printf '%s\n' "$out" | sed -n 's/^CALL_RC=//p' | head -n 1)"
-  if [ "$sock" = yes ] && [ "$crc" = 0 ]; then ok "R3 system bus: socket exists and the system bus call succeeds"
+  if [ "$sock" = yes ] && [ "$crc" = 0 ]; then r3ok=1; ok "R3 system bus: socket exists and the system bus call succeeds"
   else xfail "R3 system bus: socket=${sock:-?}, system bus call rc=${crc:-?} (login rc=$rc); start the XFCE stack (prx11claude1) first"; show "$out"; fi
 fi
 
-# R4 (XFAIL): PackageKit. pkcon backend-details must exit 0 and must not report "Failed to contact PackageKit"
-# (pkcon exits 0 even when it cannot reach the daemon, so the exit status alone would give a false pass).
+# R4 (XFAIL without the fix): PackageKit. pkcon backend-details must exit 0 and must not report "Failed to contact
+# PackageKit" (pkcon exits 0 even when it cannot reach the daemon, so the exit status alone would give a false pass).
+# With a live system bus (R3 ok) and prx-dbus-helper set as the bus service helper, R4 must PASS: activation starts
+# polkitd and packagekitd. The first activation loads the apt backend, hence the longer timeout.
 if ! have pkcon; then skipc "R4 pkcon: no pkcon in the guest"
 else
-  out="$(run --no-root-id -- bash -c 'timeout 20 pkcon backend-details; echo "PKCON_RC=$?"')"; rc=$?
+  out="$(run --no-root-id -- bash -c 'timeout 45 pkcon backend-details; echo "PKCON_RC=$?"')"; rc=$?
   prc="$(printf '%s\n' "$out" | sed -n 's/^PKCON_RC=//p' | head -n 1)"
-  if [ "$prc" = 0 ] && ! printf '%s\n' "$out" | grep -q 'Failed to contact PackageKit'; then xpass "R4 pkcon backend-details exits 0 with a backend list"
+  helper=0
+  [ "${r3ok:-0}" = 1 ] && grep -q prx-dbus-helper "$ROOT/etc/dbus-1/system-local.conf" 2>/dev/null && helper=1
+  if [ "$prc" = 0 ] && ! printf '%s\n' "$out" | grep -q 'Failed to contact PackageKit'; then
+    if [ "$helper" = 1 ]; then ok "R4 pkcon backend-details exits 0 with a backend list (prx-dbus-helper)"
+    else xpass "R4 pkcon backend-details exits 0 with a backend list"; fi
+  elif [ "$helper" = 1 ]; then bad "R4 pkcon backend-details exits ${prc:-?} with the bus and prx-dbus-helper present (login rc=$rc)"; show "$out"
   else xfail "R4 pkcon backend-details exits ${prc:-?}, PackageKit not reachable (login rc=$rc)"; show "$out"; fi
 fi
 
