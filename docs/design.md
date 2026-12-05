@@ -211,7 +211,14 @@ Principles that guide the design:
 3. Prefer in-process over out-of-process. svcpatch comes before proot, because proot slows down everything below it.
 4. Desktop integration, such as the `prx-open` bridge for `xdg-open`, is optional and is not part of the routing.
 
-## 8. Open directions
+## 8. Runtime limits (issue #2)
+
+prx runs inside an Android app, so the guest has no systemd, no logind and no real setuid. Two parts of issue #2 were fixed outside the routing:
+
+- **sudo on the proot route.** A process traced by proot has no shim, so it cannot fake uid 0, and `/usr/bin/sudo` fails its setuid check under `--no-root-id`. The adopted fix is the opt-in sudo bridge (`contrib/sudo-bridge/`): a guest `sudo` wrapper detects proot and hands the command to a host daemon, which runs it as fake root in a fresh `prx login`. Escaping dynamic Go to the shim (which would also fix this) was not attempted: the escape filter of section 5 catches only low or loader addresses, so the libc that cgo calls would run without path translation.
+- **System D-Bus.** D-Bus authenticates a client by comparing the uid it claims (its euid as the shim reports it) with SO_PEERCRED. The kernel reports the host uid for every prx process, so before the fix a bus accepted only clients in its own mode. The shim now maps SO_PEERCRED to the peer's prx identity, read from `/proc/PID/environ` (`PRX_FAKEROOT`, `PRX_CRED`, written on every shimmed exec). This trusts the environment, which matches the rest of the shim (prx is not a security boundary), and it sees the identity at exec time only. Service activation and polkit use guest files in `contrib/system-bus/`.
+
+## 9. Open directions
 
 Two directions are open. The first is to replace name lists with detection. A dynamic binary whose executable sections contain path-call `svc` sites would get svcpatch automatically. Two conditions apply. The sites must be checked against disassembly to rule out data words. And the scan cost for ordinary glibc programs must stay near zero, which depends on the static-number filter and the site cache.
 

@@ -293,6 +293,14 @@ outside
 the proot-run process. An opt-in workaround is the sudo bridge in
 \fIcontrib/sudo-bridge/\fR (see its README).
 .PP
+There is no systemd and no logind in the guest: an Android app cannot run
+systemd as PID 1. Nothing starts the System D-Bus or system services by
+itself. A desktop session can start the bus and activate polkit and
+PackageKit with the opt-in files in \fIcontrib/system-bus/\fR (see its
+README). The shim maps the peer credentials of a Unix socket to the peer's prx
+identity, read from its environment at exec time; a process that changes its
+uid without exec keeps its old identity there.
+.PP
 The svcpatch (for programs named in \fBPRX_RAWSYS\fR, and for detected ones)
 patches only the code of the main program. Detection scans every dynamic
 program once: the first run of a large binary pays the scan (about 1 s for

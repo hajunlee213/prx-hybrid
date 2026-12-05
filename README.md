@@ -187,6 +187,7 @@ If a prx-open daemon socket exists, `prx login` binds its directory into the gue
 - glibc rootfs only (no musl). A rootfs of the other architecture needs `qemu-user` (or pemu); i386 needs `qemu-i386`.
 - Guest PAM is `pam_permit` and `sudo` is `NOPASSWD`. Do not run untrusted code in it.
 - With `--no-root-id`, `sudo` fails in processes on the proot fallback that have no shim (for example children of a dynamic Go program). An opt-in workaround is the sudo bridge in `contrib/sudo-bridge/`.
+- No systemd and no logind: systemd cannot be PID 1 inside an Android app, so nothing starts the System D-Bus or system services. A desktop session can start the bus itself and activate polkit and PackageKit (gnome-software, `pkcon`) with the opt-in files in `contrib/system-bus/`.
 - Loader patching depends on glibc machine code and may fail on some versions.
 - With proot 5.4.0 on some newer kernels (seen on Linux 7.0), proot's seccomp acceleration makes the proot fallback exit with status 255 and no message. Pass `-e PROOT_NO_SECCOMP=1` to `prx login`; setting it in the host environment is not forwarded to proot.
 
@@ -194,6 +195,10 @@ If a prx-open daemon socket exists, `prx login` binds its directory into the gue
 
 ### Unreleased
 
+- **Fixed:** shim `capget()` answers libcap-ng's version probe (`hdr.version` 0) like the kernel. `dbus-daemon --system` under fake root failed with "Failed to drop capabilities: Success".
+- **Changed:** shim maps SO_PEERCRED to the peer's prx identity (fake root 0/0, `--no-root-id` virtual ids, host ids for non-prx peers), read from the peer's exec-time environment. One D-Bus bus now accepts fake-root, `--no-root-id` and `sudo` clients; before, a client whose mode differed from the bus was rejected.
+- **Fixed:** shim resends a message without a forged SCM_CREDENTIALS under `--no-root-id` too (it did so only under fake root). GDBus clients running as a service user (polkitd) could not reach the system bus.
+- **Added:** `contrib/system-bus/`: System D-Bus, polkit and PackageKit in a guest desktop session (opt-in).
 - **Added:** proot escape: with a proot that takes `--prx-escape` (`proot-prx`), dynamic programs started under the proot fallback run natively again; `PRX_PROOT_ESCAPE=0` disables it. `PRX_PROOT` auto-detection tries `proot-prx` before `proot`.
 - **Added:** proot escape handshake: prx asks `proot --prx-escape-version` and turns the escape on only for contract `1`. A mismatch or a missing answer turns it off with a warning; a proot without `--prx-escape` (upstream or Termux proot) gets a "not proot-prx" warning. `PRX_PROOT_ESCAPE=0` skips the query and the warnings.
 - **Added:** svcpatch: on aarch64, dynamic programs named in `PRX_RAWSYS` (preset `bun`, `uv`, `uvx`, `ruff`, `mise`, plus `rawsys.conf`) have their raw `svc #0` sites patched to traps that the shim handles in-process, instead of running under proot. Measured about 1.5–2.8× faster than proot. `PRX_SVCPATCH_DEBUG=1` prints diagnostics.
