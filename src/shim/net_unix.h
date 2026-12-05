@@ -372,10 +372,11 @@ EXP ssize_t sendmsg(int sockfd, const struct msghdr_t*msg, int flags) {
     }
     ssize_t rv = real_sendmsg(sockfd, mp, flags);
     int e = geterr();
-    /* Emulated credentials (fake root) cannot be honoured by the kernel, which
+    /* Emulated credentials (fake root, or --no-root-id ids such as a daemon that
+       switched to its service user) cannot be honoured by the kernel, which
        rejects the forged SCM_CREDENTIALS with EPERM. Deliver the payload anyway:
        resend it without that control message instead of pretending success. */
-    if (rv<0 && e == EPERM && VROOT() && msg && msg_has_creds(msg)) {
+    if (rv<0 && e == EPERM && (g_fake || g_user) && msg && msg_has_creds(msg)) {
         size_t cl = msg->msg_controllen;
         char*nb = malloc(cl ? cl : 1);
         if (nb) {
