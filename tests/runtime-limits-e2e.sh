@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # runtime-limits-e2e.sh - reproduction checks for the runtime limits of issue #2 (see docs/hajun/plan/prx-runtime-limits-plan-2026-12-03.md).
 # R1 is a regression check that passes today (shim route: sudo sees uid 0). R2-R4 are known failures (XFAIL) that
-# today reproduce the missing root on the proot route, the missing System D-Bus and the missing PackageKit.
+# reproduce the missing root on the proot route, the missing System D-Bus and the missing PackageKit.
+# R3 passes while the prx11 XFCE stack runs: its xfce-session-start starts the System D-Bus (plan T2). The test does
+# not start a bus of its own (it would share /run/dbus with a live stack and could leak a daemon).
 # Optional bridge mode: RL_SUDO_BRIDGE_DIR=<running prx-sudo-daemon dir> and RL_SUDO_BRIDGE_GUESTBIN=<dir with the
 # sudo wrapper and prx-sudo-client> run R2 through contrib/sudo-bridge, where it must pass.
 # An xfail is expected to fail; an xpass (expected failure that passed) is printed loudly and is not counted as a FAIL,
@@ -98,7 +100,8 @@ o=$(sudo -n id -u 2>&1); echo "SUDO_RC=$?"; echo "$o"'
   else xfail "R2 proot: sudo -n id -u fails under proot (TracerPid $tr, rc=$src)"; show "$out"; fi
 fi
 
-# R3 (XFAIL): System D-Bus. The socket must exist in the guest and a call on the system bus must succeed.
+# R3 (XFAIL without the stack): System D-Bus. The socket must exist in the guest and a call on the system bus must
+# succeed. The bus comes from the prx11 XFCE stack (prx11claude1); without it R3 stays XFAIL.
 if ! have dbus-send && ! have busctl; then skipc "R3 system bus: neither dbus-send nor busctl in the guest"
 else
   if have dbus-send; then
@@ -111,7 +114,7 @@ else
   sock="$(printf '%s\n' "$out" | sed -n 's/^SOCK=//p' | head -n 1)"
   crc="$(printf '%s\n' "$out" | sed -n 's/^CALL_RC=//p' | head -n 1)"
   if [ "$sock" = yes ] && [ "$crc" = 0 ]; then ok "R3 system bus: socket exists and the system bus call succeeds"
-  else xfail "R3 system bus: socket=${sock:-?}, system bus call rc=${crc:-?} (login rc=$rc)"; show "$out"; fi
+  else xfail "R3 system bus: socket=${sock:-?}, system bus call rc=${crc:-?} (login rc=$rc); start the XFCE stack (prx11claude1) first"; show "$out"; fi
 fi
 
 # R4 (XFAIL): PackageKit. pkcon backend-details must exit 0 and must not report "Failed to contact PackageKit"
