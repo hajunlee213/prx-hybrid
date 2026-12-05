@@ -4,6 +4,21 @@
 #include "../src/prx.c"
 extern int printf(const char*, ...);
 
+/* feeds an environment to the streaming peer scan in pieces of `step` bytes, as the kernel read loop does */
+static int peer_test(const char*buf, long n, long step, u32*eu, u32*eg) {
+    struct peer_env st;
+    memset(&st, 0, sizeof st);
+    st.fake = -1;
+    for (long i = 0; i<n && !peer_decided(&st); i += step) {
+        long k = n-i<step ? n-i : step;
+        peer_feed(&st, buf+i, k);
+    }
+    if (!peer_decided(&st) && st.el) peer_entry(&st);
+    *eu = st.eu;
+    *eg = st.eg;
+    return peer_result(&st);
+}
+
 int main(int argc, char**argv) {
     int bad = 0;
     if (argc < 2) return 255;
@@ -173,6 +188,63 @@ int main(int argc, char**argv) {
         h.version = 0;
         if (capget(&h, NULL) != 0 || h.version != 0x20080522) bad |= 134217728;
         g_user = 0; g_cr[C_EU] = 0;
+    }
+
+    /* SO_PEERCRED of a prx peer: its exec-time environment decides (fake root 0/0, --no-root-id euid/egid, host = no marker);
+       the scan is streamed, so the result must not depend on how the environment is split into reads */
+    {
+        const char fk1[] = "PATH=/bin\0PRX_FAKEROOT=1\0PRX_CRED=10279,1000,10279,1000,10279,1001,10279,1001:\0";
+        const char cr0[] = "PRX_FAKEROOT=0\0PRX_VUSER=u\0PRX_CRED=10279,1000,10279,1000,10279,1001,10279,1001:5001\0";
+        const char crf[] = "PRX_CRED=10279,1000,10279,1000,10279,1001,10279,1001:5001\0PRX_FAKEROOT=0\0";
+        const char host[] = "PATH=/bin\0XPRX_FAKEROOT=1\0PRX_FAKEROOTS=1\0FOO=PRX_CRED=1,2,3,4,5,6,7,8:\0";
+        const char badc[] = "PRX_FAKEROOT=0\0PRX_CRED=10279,1000,10279,1000,10279,1001,10279,1001\0";
+        const char fkcut[] = "PRX_FAKEROOT=1\0PATH=/bin/sh and more";
+        const char crcut[] = "PRX_FAKEROOT=0\0PRX_CRED=10279,1000,10279,1000,10279,1001,10279,1001:";
+        const char crshort[] = "PRX_FAKEROOT=0\0PRX_CRED=10279,1000,10279";
+        u32 eu = 0, eg = 0;
+        int steps[3] = {1, 7, 4096};
+        /* a long entry first, then the markers: the scan must get past the first read */
+        char lng[20200];
+        memcpy(lng, "PATH=", 5);
+        memset(lng + 5, 'y', 20000);
+        lng[20005] = 0;
+        memcpy(lng + 20006, "PRX_FAKEROOT=0", 14);
+        lng[20020] = 0;
+        memcpy(lng + 20021, "PRX_CRED=10279,1000,10279,1000,10279,1001,10279,1001:5001", 57);
+        for (int k = 0; k < 3; k++) {
+            int s = steps[k];
+            if (peer_test(fk1, sizeof fk1 - 1, s, &eu, &eg) != PEER_FAKE) bad |= 536870912;
+            if (peer_test(cr0, sizeof cr0 - 1, s, &eu, &eg) != PEER_CRED || eu != 1000 || eg != 1001) bad |= 536870912;
+            if (peer_test(crf, sizeof crf - 1, s, &eu, &eg) != PEER_CRED || eu != 1000 || eg != 1001) bad |= 536870912;
+            if (peer_test(host, sizeof host - 1, s, &eu, &eg) != PEER_HOST) bad |= 536870912;
+            if (peer_test(badc, sizeof badc - 1, s, &eu, &eg) != PEER_UNKNOWN) bad |= 536870912;
+            if (peer_test(fkcut, sizeof fkcut - 1, s, &eu, &eg) != PEER_FAKE) bad |= 536870912;
+            if (peer_test(crcut, sizeof crcut - 1, s, &eu, &eg) != PEER_CRED || eg != 1001) bad |= 536870912;
+            if (peer_test(crshort, sizeof crshort - 1, s, &eu, &eg) != PEER_UNKNOWN) bad |= 536870912;
+            if (peer_test(lng, 20021 + 57, s, &eu, &eg) != PEER_CRED || eu != 1000) bad |= 536870912;
+        }
+        if (peer_ids(0, &eu, &eg) != PEER_HOST || peer_ids(0x7ffffff0u, &eu, &eg) != PEER_UNKNOWN) bad |= 536870912;
+        if (!getenv("PRX_FAKEROOT")) {
+            extern int getpid(void);
+            if (peer_ids((u32) getpid(), &eu, &eg) != PEER_HOST) bad |= 536870912;
+        }
+    }
+    /* getsockopt SO_PEERCRED on a fake-root server: a host peer (this process, no marker) keeps its kernel ids, not 0 */
+    {
+        extern int socketpair(int, int, int, int*);
+        int sp[2];
+        u32 uc[3];
+        unsigned l = sizeof uc;
+        u32 ru = (u32) sc(N_getuid, 0, 0, 0, 0, 0, 0), rg = (u32) sc(N_getgid, 0, 0, 0, 0, 0, 0);
+        int sv_fake = g_fake, sv_user = g_user;
+        u32 sv_ru = g_ruid, sv_rg = g_rgid;
+        if (!getenv("PRX_FAKEROOT") && !getenv("PRX_CRED") && socketpair(1, 1, 0, sp) == 0) {
+            g_fake = 1; g_user = 0; g_ruid = ru; g_rgid = rg;
+            if (getsockopt(sp[0], 1, 17, uc, &l) != 0 || uc[1] != ru || uc[2] != rg) bad |= 1073741824;
+            g_fake = sv_fake; g_user = sv_user; g_ruid = sv_ru; g_rgid = sv_rg;
+            sc(N_close, sp[0], 0, 0, 0, 0, 0);
+            sc(N_close, sp[1], 0, 0, 0, 0, 0);
+        }
     }
 
     printf("%d\n", bad);

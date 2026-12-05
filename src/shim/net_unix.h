@@ -177,6 +177,111 @@ EXP int setsockopt(int fd, int level, int optname, const void*optval, unsigned i
     if (r<0 && level == SOL_SOCKET_ && optname == SO_PASSCRED_) return 0;
     return r;
 }
+/* Peer ids of a prx process. Its exec-time environment (/proc/PID/environ, filled by mkenv() for every
+   shimmed exec) says what it is: PRX_FAKEROOT=1 is fake root (ids 0/0); PRX_FAKEROOT=0 with PRX_CRED is
+   --no-root-id, whose encoding (pwdb.h cr_encode) is ru,eu,su,fu,rg,eg,sg,fg: fields 1 and 5 are the virtual
+   euid and egid. An environment without these markers belongs to a host process, and the kernel ids stand.
+   The environment can be far larger than any buffer (PRX_LIBPATH alone reaches 64 KiB), so it is streamed:
+   only the head of each entry is kept, and the scan stops once the answer is known. */
+#define PEER_CHUNK 4096
+#define PEER_ENT 160
+enum { PEER_UNKNOWN, PEER_HOST, PEER_FAKE, PEER_CRED };
+struct peer_env {
+    char ent[PEER_ENT];   /* head of the entry being read */
+    long el;              /* its length so far (may exceed PEER_ENT) */
+    int fake;             /* PRX_FAKEROOT: -1 not seen, 0, 1 */
+    int cr;               /* a PRX_CRED entry with its eight fields was read */
+    int bad;              /* a PRX_CRED entry was malformed */
+    u32 eu, eg;
+};
+static int peer_num(const char**p, const char*end, u32*v) {
+    const char*s = *p;
+    u32 r = 0;
+    if (s>=end || *s<'0' || *s>'9') return 0;
+    while (s<end && *s >= '0' && *s <= '9') r = r*10+(u32)(*s++-'0');
+    *v = r;
+    *p = s;
+    return 1;
+}
+static void peer_entry(struct peer_env*st) {
+    const char*p = st->ent;
+    long n = st->el<PEER_ENT ? st->el : PEER_ENT;
+    if (st->el>=13 && memcmp(p, "PRX_FAKEROOT=", 13) == 0) st->fake = (st->el>=14 && p[13] == '1');
+    else if (st->el>=9 && memcmp(p, "PRX_CRED=", 9) == 0) {
+        const char*q = p+9, *end = p+n;
+        u32 t[8];
+        for (int i = 0; i<8; i++) {
+            if (!peer_num(&q, end, &t[i]) || q>=end || *q != ((i<7) ? ',' : ':')) {
+                st->bad = 1;
+                return;
+            }
+            q++;
+        }
+        st->cr = 1;
+        st->eu = t[1];
+        st->eg = t[5];
+    }
+}
+static void peer_feed(struct peer_env*st, const char*p, long n) {
+    for (long i = 0; i<n; i++) {
+        if (p[i]) {
+            if (st->el<PEER_ENT) st->ent[st->el] = p[i];
+            st->el++;
+        } else {
+            peer_entry(st);
+            st->el = 0;
+        }
+    }
+}
+static int peer_decided(const struct peer_env*st) {
+    return st->bad || st->fake == 1 || (st->fake == 0 && st->cr);
+}
+static int peer_result(const struct peer_env*st) {
+    if (st->bad) return PEER_UNKNOWN;
+    if (st->fake == 1) return PEER_FAKE;
+    if (st->fake == 0 && st->cr) return PEER_CRED;
+    return PEER_HOST;
+}
+static int peer_ids(u32 pid, u32*eu, u32*eg) {
+    if (!pid) return PEER_HOST;
+    char path[32], dg[12];
+    char*w = path;
+    memcpy(w, "/proc/", 6);
+    w += 6;
+    int nd = 0;
+    u32 v = pid;
+    do {
+        dg[nd++] = (char) ('0'+v%10);
+        v /= 10;
+    } while (v);
+    while (nd) *w++ = dg[--nd];
+    memcpy(w, "/environ", 9);
+    long fd = SC4(N_openat, AT_FDCWD, path, O_RDONLY|O_CLOEXEC, 0);
+    if (fd<0) return PEER_UNKNOWN;
+    struct peer_env st;
+    memset(&st, 0, sizeof st);
+    st.fake = -1;
+    char ch[PEER_CHUNK];
+    int r = PEER_UNKNOWN;
+    for (;;) {
+        long got = SC3(N_read, fd, ch, sizeof ch);
+        if (got<0) break;
+        if (got == 0) {
+            if (st.el) peer_entry(&st);
+            r = peer_result(&st);
+            break;
+        }
+        peer_feed(&st, ch, got);
+        if (peer_decided(&st)) {
+            r = peer_result(&st);
+            break;
+        }
+    }
+    sc(N_close, fd, 0, 0, 0, 0, 0);
+    *eu = st.eu;
+    *eg = st.eg;
+    return r;
+}
 EXP int getsockopt(int fd, int level, int optname, void*optval, unsigned int*optlen) {
     static int(*real_getsockopt)(int, int, int, void*, unsigned int*);
     if (!real_getsockopt) real_getsockopt = nextsym("getsockopt");
@@ -189,12 +294,26 @@ EXP int getsockopt(int fd, int level, int optname, void*optval, unsigned int*opt
         }
     }
     int r = real_getsockopt ? real_getsockopt(fd, level, optname, optval, optlen) : 0;
-    /* SO_PEERCRED reports host ids; map them like stat() so the peer of a
-       fake-root process sees the same uid/gid that getuid()/getgid() return. */
-    if (r == 0 && level == SOL_SOCKET_ && optname == 17 && VROOT() && optval && optlen && *optlen >= 12) {
+    /* SO_PEERCRED reports host ids. In a prx server the ids of a prx peer are its virtual ones (fake root
+       0/0, --no-root-id euid/egid), so one bus takes both kinds of client: a SASL EXTERNAL uid the client
+       sends is compared with the id the bus reads back. Host peers keep the kernel ids. If the peer's
+       environment cannot be read, the old rule stands: a fake-root or emulated-root server maps the
+       host ids to 0. */
+    if (r == 0 && level == SOL_SOCKET_ && optname == 17 && (g_fake || g_user) && optval && optlen && *optlen >= 12) {
         u32*c = (u32*) optval;
-        if (c[1] == g_ruid) c[1] = 0;
-        if (c[2] == g_rgid) c[2] = 0;
+        u32 eu = 0, eg = 0;
+        /* the kernel uid of a process of this user is our real uid; any other peer gets the old rule below */
+        int k = (c[1] == g_ruid) ? peer_ids(c[0], &eu, &eg) : PEER_UNKNOWN;
+        if (k == PEER_FAKE) {
+            c[1] = 0;
+            if (c[2] == g_rgid) c[2] = 0;
+        } else if (k == PEER_CRED) {
+            c[1] = eu;
+            if (c[2] == g_rgid) c[2] = eg;
+        } else if (k == PEER_UNKNOWN && VROOT()) {
+            if (c[1] == g_ruid) c[1] = 0;
+            if (c[2] == g_rgid) c[2] = 0;
+        }
     }
     return r;
 }
