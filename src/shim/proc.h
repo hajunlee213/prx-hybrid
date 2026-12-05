@@ -10,6 +10,15 @@ struct cap_data_t {
     u32 inheritable;
 };
 EXP int capget(struct cap_header_t*hdrp, struct cap_data_t*datap) {
+    /* kernel behaviour for an unknown hdr.version (libcap-ng probes with 0): store the preferred version, and with datap that is EINVAL */
+    if ((g_user && g_cr[C_EU] != 0) || VROOT()) {
+        if (hdrp && hdrp->version != 0x19980330 && hdrp->version != 0x20071026 && hdrp->version != 0x20080522) {
+            hdrp->version = 0x20080522;
+            if (!datap) return 0;
+            *__errno_location() = EINVAL;
+            return -1;
+        }
+    }
     if (g_user && g_cr[C_EU] != 0) {
         if (datap) {
             memset(datap, 0, sizeof (struct cap_data_t));

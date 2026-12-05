@@ -154,6 +154,26 @@ int main(int argc, char**argv) {
             svc_guard_prev(0x91000400u) || svc_guard_prev(0xd503201fu)) bad |= 67108864;
     }
 #endif
+    /* capget under fake root and under g_user (non-root): libcap-ng probes with hdr.version 0 and expects the preferred version back */
+    {
+        struct cap_header_t h;
+        struct cap_data_t d[2];
+        g_fake = 1; g_user = 0;
+        h.pid = 0; h.version = 0;
+        if (capget(&h, NULL) != 0 || h.version != 0x20080522) bad |= 134217728;
+        h.version = 0;
+        *__errno_location() = 0;
+        if (capget(&h, d) != -1 || *__errno_location() != EINVAL || h.version != 0x20080522) bad |= 134217728;
+        h.version = 0x20080522;
+        memset(d, 0, sizeof d);
+        if (capget(&h, d) != 0) bad |= 268435456;
+        for (int i = 0; i < 2; i++)
+            if (d[i].effective != 0xffffffff || d[i].permitted != 0xffffffff || d[i].inheritable != 0xffffffff) bad |= 268435456;
+        g_fake = 0; g_user = 1; g_cr[C_EU] = 1000;
+        h.version = 0;
+        if (capget(&h, NULL) != 0 || h.version != 0x20080522) bad |= 134217728;
+        g_user = 0; g_cr[C_EU] = 0;
+    }
 
     printf("%d\n", bad);
     return bad ? 1 : 0;
