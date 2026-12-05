@@ -187,6 +187,7 @@ If a prx-open daemon socket exists, `prx login` binds its directory into the gue
 - glibc rootfs only (no musl). A rootfs of the other architecture needs `qemu-user` (or pemu); i386 needs `qemu-i386`.
 - Guest PAM is `pam_permit` and `sudo` is `NOPASSWD`. Do not run untrusted code in it.
 - With `--no-root-id`, `sudo` fails in processes on the proot fallback that have no shim (for example children of a dynamic Go program). An opt-in workaround is the sudo bridge in `contrib/sudo-bridge/`.
+- Namespaces: on Android, creating user, mount or PID namespaces fails for an app (EINVAL or EPERM); under the proot fallback the call may report success without effect. Tools that sandbox their children this way may fail. Issue #2 reported `fork/exec .../language_server: operation not permitted` from Antigravity with its terminal sandbox (`enableTerminalSandbox`) on; it was not reproduced. If it happens, turn that sandbox off.
 - No systemd and no logind: systemd cannot be PID 1 inside an Android app, so nothing starts the System D-Bus or system services. A desktop session can start the bus itself and activate polkit and PackageKit (gnome-software, `pkcon`) with the opt-in files in `contrib/system-bus/`.
 - Loader patching depends on glibc machine code and may fail on some versions.
 - With proot 5.4.0 on some newer kernels (seen on Linux 7.0), proot's seccomp acceleration makes the proot fallback exit with status 255 and no message. Pass `-e PROOT_NO_SECCOMP=1` to `prx login`; setting it in the host environment is not forwarded to proot.
