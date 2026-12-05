@@ -1,0 +1,32 @@
+#!/bin/sh
+# prx: replacement for dbus-daemon-launch-helper. The system bus calls it with a service name (argv[1]).
+# It finds the .service file in system-services, reads Exec= and User=, becomes that user through the
+# shim's emulated sudo, and execs the service. Exec'ing as that user makes the uid the service claims on
+# the bus match the uid the bus reads back (the prx shim maps SO_PEERCRED to the peer's exec-time prx ids).
+# polkitd switches its uid by itself after start, which the bus would not see, so it starts as polkitd.
+# Exit codes follow dbus activation-exit-codes.h (5 no service, 7 bad file, 8 exec failed, 9 bad args).
+# Installed by /etc/dbus-1/system-local.conf (<servicehelper>). Remove both files to undo.
+name=$1
+[ -n "$name" ] || exit 9
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+f=
+for d in /usr/local/share/dbus-1/system-services /usr/share/dbus-1/system-services /lib/dbus-1/system-services; do
+  for s in "$d"/*.service; do
+    [ -f "$s" ] || continue
+    if grep -qx "Name=$name" "$s"; then f=$s; break 2; fi
+  done
+done
+[ -n "$f" ] || exit 5
+exe=$(sed -n 's/^Exec=//p' "$f" | head -n 1)
+user=$(sed -n 's/^User=//p' "$f" | head -n 1)
+[ -n "$exe" ] || exit 7
+case $exe in
+  /usr/lib/polkit-1/polkitd|/usr/lib/polkit-1/polkitd\ *) user=polkitd ;;
+esac
+[ -n "$user" ] || user=root
+# The Exec= line is split into words on purpose (.service files have no quoting rules here).
+# shellcheck disable=SC2086
+if [ "$(id -un)" = "$user" ]; then exec $exe; fi
+# shellcheck disable=SC2086
+exec sudo -n -u "$user" -- $exe
+exit 8

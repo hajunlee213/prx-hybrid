@@ -1,0 +1,7 @@
+// prx: allow every polkit action for the guest desktop user and root. There is no logind, so polkit cannot
+// tell that the user sits in an active local session; this rule takes its place. prx is not a security
+// boundary and guest sudo is NOPASSWD already. Replace USER with the host user name (`id -un` in a
+// `prx login --no-root-id` session). Remove the file to undo.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "USER" || subject.user == "root") return polkit.Result.YES;
+});
