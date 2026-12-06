@@ -53,6 +53,8 @@ static void prx_do_init(char**envp) {
     g_proot_noderef = 0;
     g_proot_escape = 0;
     g_rawsys[0] = 0;
+    g_chromium_compat = 1;
+    g_chromium_flags[0] = 0;
     g_svc_enabled = 1;
     g_svc_auto = 1;
     g_svc_dbg = 0;
@@ -66,6 +68,8 @@ static void prx_do_init(char**envp) {
         else if (envmatch(s, "PRX_BIND")) copyval(g_bindenv, sizeof g_bindenv, s+9);
         else if (envmatch(s, "PRX_DNS")) copyval(g_dns, sizeof g_dns, s+8);
         else if (envmatch(s, "PRX_SELF_EXE")) copyval(g_self_exe, PM, s+13);
+        else if (envmatch(s, "PRX_CHROMIUM_COMPAT")) g_chromium_compat = !(s[20] == '0' && s[21] == 0);
+        else if (envmatch(s, "PRX_CHROMIUM_FLAGS")) copyval(g_chromium_flags, sizeof g_chromium_flags, s+19);
         else if (envmatch(s, "PRX_SESSION")) copyval(g_sess, sizeof g_sess, s+12);
         else if (envmatch(s, "PRX_NO_ARGV0")) g_noargv0 = (s[13] == '1');
         else if (envmatch(s, "PRX_SECCOMP")) g_seccomp = (s[12] != '0');

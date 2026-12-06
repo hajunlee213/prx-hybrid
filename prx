@@ -83,6 +83,11 @@ Environment:
   PRX_PROOT_SKIP=L  Colon-separated guest paths/names excluded from proot fallback
   PRX_SVCPATCH_DEBUG=1
                     Print svcpatch scan statistics and the trap log to stderr
+  PRX_CHROMIUM_COMPAT=0|1
+                    0 = no --no-sandbox and no extra flags for Chromium/Electron/CEF programs (default 1)
+  PRX_CHROMIUM_FLAGS=L
+                    Space-separated flags added to those programs (32 at most; GPU flags are left out
+                    when the command line picks its own GPU mode)
   PRX_OPEN_AUTO=0|1 1 = auto-bind host prx-open socket dir when present (default 1)
   GLIBC_TUNABLES    Passed to the guest (default: glibc.pthread.rseq=0)
   PEMU_JIT=0        Disable the pemu JIT (pass into the guest with -e PEMU_JIT=0)
@@ -694,6 +699,22 @@ return 0
 fi
 LP="$LP:$1"
 }
+# prx_libpath_keep DIR: 0 when DIR belongs in the global library path. Left out: Electron and Chromium resource
+# and GPU-driver stub directories (*/resources, */hidden-gpu-drivers), application bundles (resources.pak or
+# icudtl.dat next to the binary) and directories without a real ELF shared object (text stubs).
+prx_libpath_keep() {
+local d="$1" f hex
+case "$d" in */resources|*/resources/*|*/hidden-gpu-drivers|*/hidden-gpu-drivers/*) return 1 ;; esac
+if [ -f "$d/resources.pak" ] || [ -f "$d/icudtl.dat" ]; then return 1; fi
+for f in "$d"/*.so*; do
+[ -f "$f" ] || continue
+# ELF magic 7f 'E' 'L' 'F'; the first real ELF in the directory is enough
+hex="$(od -An -tx1 -N4 -- "$f" 2>/dev/null)" || hex=""
+hex="${hex//[[:space:]]/}"
+if [ "$hex" = 7f454c46 ]; then return 0; fi
+done
+return 1
+}
 prx_addmember() {
 local f="$1" g="$2" m="$3" tmp="$1.prx.$$" line list
 {
@@ -1106,10 +1127,13 @@ for d in \
 LP="${LP:+$LP:}$d"
 done
 [ -n "${PLCD:-}" ] && LP="$PLCD:$LP"
-local cf cache="$PRX_HOME/lib/libpath-$name" stale=0 dbf pkgdb=0
+local cf cache="$PRX_HOME/lib/libpath-$name" stale=0 dbf pkgdb=0 cache_hdr=""
 if [ ! -s "$cache" ]; then
 stale=1
 else
+# a cache from an older prx (no version header, or entries that the filter below would drop) is rebuilt once
+IFS= read -r cache_hdr < "$cache" || true
+[ "$cache_hdr" = "# prx-libpath-v2" ] || stale=1
 # the package database changes whenever libraries are installed or removed
 for dbf in "$R/var/lib/dpkg/status" "$R/var/lib/rpm" "$R/var/lib/pacman/local" "$R/lib/apk/db/installed"; do
 if [ -e "$dbf" ]; then
@@ -1129,13 +1153,20 @@ local -a scan=()
 for d in "$R/usr/lib" "$R/lib" "$R/usr/local/lib" "$R/usr/lib64" "$R/lib64" "$R/usr/libexec" "$R/libexec"; do
 if [ -d "$d" ] && [ ! -L "$d" ]; then scan+=("$d"); fi
 done
+local ctmp="$cache.$$"
+{
+printf '# prx-libpath-v2\n'
 if [ ${#scan[@]} -gt 0 ]; then
 find "${scan[@]}" -mindepth 1 \( -type f -o -type l \) -name "*.so*" 2>/dev/null \
-| sed 's|/[^/]*$||' | sort -u > "$cache" 2>/dev/null || true
+| sed 's|/[^/]*$||' | sort -u | while IFS= read -r d; do
+if prx_libpath_keep "$d"; then printf '%s\n' "$d"; fi
+done
 fi
+} > "$ctmp" 2>/dev/null && mv -f "$ctmp" "$cache" 2>/dev/null || rm -f "$ctmp"
 fi
 if [ -s "$cache" ]; then
 while IFS= read -r d; do
+case "$d" in ''|'#'*) continue ;; esac
 [ -d "$d" ] && lp_add "$d"
 done < "$cache"
 fi
@@ -1148,6 +1179,11 @@ done
 local SH; SH="$(find_shell "$R")" || die "No suitable shell (bash/sh) found in rootfs"
 local gshell=/bin/bash
 case "$SH" in */sh) gshell=/bin/sh ;; esac
+# PRX_SELF_EXE: where the initial shell's /proc/self/exe must point, the real file (symlinks resolved) inside the
+# rootfs, e.g. /usr/bin/bash for /bin/bash. SHELL keeps $gshell.
+local self_exe="$gshell" sh_real=""
+sh_real="$(readlink -f "$SH" 2>/dev/null)" || sh_real=""
+if [ -n "$sh_real" ] && [ "${sh_real#"$R/"}" != "$sh_real" ]; then self_exe="${sh_real#"$R"}"; fi
 local startdir; startdir="$(rpath "$R" "$wd")" || startdir=""
 [ -n "$startdir" ] && [ -d "$startdir" ] || { startdir="$R"; wd=/; }
 local -a prog
@@ -1278,6 +1314,11 @@ watcher=$!
 rfd=""
 fi
 fi
+# Chromium layer settings of the caller's environment (src/shim/exec.h): set here, so -e VAR=... given to this
+# login comes later in the launch and wins
+local -a chromium_envs=()
+if [ -n "${PRX_CHROMIUM_COMPAT+x}" ]; then chromium_envs+=(PRX_CHROMIUM_COMPAT="$PRX_CHROMIUM_COMPAT"); fi
+if [ -n "${PRX_CHROMIUM_FLAGS+x}" ]; then chromium_envs+=(PRX_CHROMIUM_FLAGS="$PRX_CHROMIUM_FLAGS"); fi
 local -a launch=(
 env -i
 HOME="$home_val" USER="$user_val" LOGNAME="$user_val" SHELL="$gshell"
@@ -1285,10 +1326,11 @@ TERM="${TERM:-xterm-256color}" LANG="$LANGV"
 LOCPATH="$R/usr/lib/locale" GCONV_PATH="$GCONV"
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 PRX_ROOTFS="$R" PRX_SHIM="$SHIM" PRX_LIBPATH="$LP" PRX_BIND="$binds"
-PRX_SESSION="$tok" PRX_SELF_EXE="$gshell"
+PRX_SESSION="$tok" PRX_SELF_EXE="$self_exe"
 PRX_DNS="$cur_dns" PRX_FAKEROOT="$fake" PRX_VUSER="$vuser"
 PRX_TRACE="$trace" PRX_LOADER="$PL" PRX_NO_ARGV0="$NOARGV0"
 PRX_SECCOMP="$seccomp" GLIBC_TUNABLES="$tun"
+${chromium_envs[@]+"${chromium_envs[@]}"}
 ${ldenv[@]+"${ldenv[@]}"}
 ${term_envs[@]+"${term_envs[@]}"}
 ${tz_envs[@]+"${tz_envs[@]}"}

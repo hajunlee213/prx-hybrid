@@ -29,7 +29,7 @@ static int is_esc(const char*e) {
     return strncmp(e, "PRX_ESC_", 8) == 0;
 }
 static int is_ours(const char*e) {
-    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_TRACE") || envmatch(e, "PRX_SESSION") || envmatch(e, "PRX_PROOT") || envmatch(e, "PRX_PROOT_TMP") || envmatch(e, "PRX_PROOT_FORCE") || envmatch(e, "PRX_PROOT_SKIP") || envmatch(e, "PRX_PROOT_FLAGS") || envmatch(e, "PRX_PROOT_NODEREF") || envmatch(e, "PRX_PROOT_ESCAPE") || envmatch(e, "PRX_RAWSYS") || envmatch(e, "PRX_SVCPATCH") || envmatch(e, "PRX_SVCPATCH_DEBUG") || is_esc(e);
+    return envmatch(e, "LD_PRELOAD") || envmatch(e, "PRX_ROOTFS") || envmatch(e, "PRX_SHIM") || envmatch(e, "PRX_LIBPATH") || envmatch(e, "PRX_BIND") || envmatch(e, "PRX_FAKEROOT") || envmatch(e, "PRX_DNS") || envmatch(e, "PRX_LOADER") || envmatch(e, "PRX_QEMU") || envmatch(e, "QEMU_SET_ENV") || envmatch(e, "PRX_SELF_EXE") || envmatch(e, "PRX_VUSER") || envmatch(e, "PRX_CRED") || envmatch(e, "PRX_NO_ARGV0") || envmatch(e, "PRX_SECCOMP") || envmatch(e, "PRX_TRACE") || envmatch(e, "PRX_SESSION") || envmatch(e, "PRX_PROOT") || envmatch(e, "PRX_PROOT_TMP") || envmatch(e, "PRX_PROOT_FORCE") || envmatch(e, "PRX_PROOT_SKIP") || envmatch(e, "PRX_PROOT_FLAGS") || envmatch(e, "PRX_PROOT_NODEREF") || envmatch(e, "PRX_PROOT_ESCAPE") || envmatch(e, "PRX_RAWSYS") || envmatch(e, "PRX_SVCPATCH") || envmatch(e, "PRX_SVCPATCH_DEBUG") || envmatch(e, "PRX_CHROMIUM_COMPAT") || envmatch(e, "PRX_CHROMIUM_FLAGS") || is_esc(e);
 }
 static const char*env_get(char*const envp[], const char*key) {
     if (!envp) return NULL;
@@ -38,6 +38,15 @@ static const char*env_get(char*const envp[], const char*key) {
         if (strncmp(envp[i], key, kl) == 0 && envp[i][kl] == '=') return envp[i]+kl+1;
     }
     return NULL;
+}
+/* Chromium layer settings for this exec: the environment's value wins, else the shim's own */
+static int eff_chromium_compat(char*const envp[]) {
+    const char*v = env_get(envp, "PRX_CHROMIUM_COMPAT");
+    return v ? !(v[0] == '0' && v[1] == 0) : g_chromium_compat;
+}
+static const char*eff_chromium_flags(char*const envp[]) {
+    const char*v = env_get(envp, "PRX_CHROMIUM_FLAGS");
+    return v ? v : g_chromium_flags;
 }
 #if defined(__i386__)
 /* ELF32 (the only class an i386 guest can run) */

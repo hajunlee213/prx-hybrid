@@ -1,12 +1,33 @@
 /* exec.h - exec/spawn/system/popen with loader and env rewriting; prep_exec builds argv and env for the route of classify_exec() (route.h)
  * Part of the prx shim (unity build: included by src/prx.c, not a standalone header). */
-static const char*build_libpath(struct ar*a, const char*rp) {
+/* length of the $ORIGIN or ${ORIGIN} token at the start of the RUNPATH entry [q, e) (it must end the entry or be
+   followed by '/'); 0 when the entry does not start with one */
+static size_t origin_tok(const char*q, const char*e) {
+    size_t n = (size_t)(e-q);
+    if (n>=7 && memcmp(q, "$ORIGIN", 7) == 0 && (n == 7 || q[7] == '/')) return 7;
+    if (n>=9 && memcmp(q, "${ORIGIN}", 9) == 0 && (n == 9 || q[9] == '/')) return 9;
+    return 0;
+}
+/* length of the directory part of the absolute host path host_exe ("/" for a file directly under the root);
+   0 when host_exe is NULL or relative, i.e. there is no $ORIGIN to expand */
+static size_t origin_dirlen(const char*host_exe) {
+    if (!host_exe || host_exe[0] != '/') return 0;
+    size_t k = 0;
+    for (size_t i = 0; host_exe[i]; i++) if (host_exe[i] == '/') k = i;
+    return k ? k : 1;
+}
+/* --library-path value for a program whose RUNPATH/RPATH is rp: absolute entries are translated to host paths,
+   $ORIGIN entries become the directory of host_exe (the program's host path; NULL when not known), then the
+   global library path. */
+static const char*build_libpath(struct ar*a, const char*rp, const char*host_exe) {
     if (!rp || !rp[0] || !g_rl) return g_libpath;
-    size_t gl = strlen(g_libpath), tot = gl+1;
+    size_t gl = strlen(g_libpath), tot = gl+1, odl = origin_dirlen(host_exe);
     for (const char*q = rp; *q; ) {
         const char*e = q;
         while (*e && *e != ':') e++;
+        size_t ot = 0;
         if (*q == '/') tot += g_rl+(size_t)(e-q)+1;
+        else if (odl && (ot = origin_tok(q, e))) tot += odl+(size_t)(e-q)-ot+1;
         q = *e ? e+1 : e;
     }
     char*o = am(a, tot);
@@ -15,11 +36,18 @@ static const char*build_libpath(struct ar*a, const char*rp) {
     for (const char*q = rp; *q; ) {
         const char*e = q;
         while (*e && *e != ':') e++;
+        size_t ot = 0;
         if (*q == '/') {
             memcpy(o+k, g_root, g_rl);
             k += g_rl;
             memcpy(o+k, q, (size_t)(e-q));
             k += (size_t)(e-q);
+            o[k++] = ':';
+        } else if (odl && (ot = origin_tok(q, e))) {
+            memcpy(o+k, host_exe, odl);
+            k += odl;
+            memcpy(o+k, q+ot, (size_t)(e-q)-ot);
+            k += (size_t)(e-q)-ot;
             o[k++] = ':';
         }
         q = *e ? e+1 : e;
@@ -68,7 +96,7 @@ static void exec_cred_prepare(const char*h) {
 static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_exe) {
     int n = 0;
     while (envp && envp[n]) n++;
-    char**ne = am(a, (size_t)(n+40)*sizeof (char*));
+    char**ne = am(a, (size_t)(n+48)*sizeof (char*));
     if (!ne) return NULL;
     int k = 0;
     const char*user_preload = NULL;
@@ -121,6 +149,12 @@ static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_ex
             if (g_proot_flags[0]) ne[k++] = acat(a, "PRX_PROOT_FLAGS=", g_proot_flags);
         }
         if (SVC_OK && g_svc_dbg) ne[k++] = acat(a, "PRX_SVCPATCH_DEBUG=", g_svc_dbg >= 2 ? "2" : "1");
+        /* Chromium settings travel with the environment; the default (on, no extra flags) is not written out */
+        if (!eff_chromium_compat(envp)) ne[k++] = acat(a, "PRX_CHROMIUM_COMPAT=", "0");
+        {
+            const char*cf = eff_chromium_flags(envp);
+            if (cf[0]) ne[k++] = acat(a, "PRX_CHROMIUM_FLAGS=", cf);
+        }
         int has = 0;
         for (int i = 0; i<n; i++) if (envmatch(envp[i], "GLIBC_TUNABLES")) has = 1;
         if (!has && SECCOMP_ON()) ne[k++] = acat(a, "GLIBC_TUNABLES=", "glibc.pthread.rseq=0");
@@ -147,6 +181,114 @@ static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_ex
     ne[k] = NULL;
     for (int i = 0; i<k; i++) if (!ne[i]) return NULL;
     return ne;
+}
+/* ---- Chromium / Electron / CEF compatibility (PRX_CHROMIUM_COMPAT, PRX_CHROMIUM_FLAGS) ----
+   The main binary is recognised by its layout: an ELF of at least 16 MiB next to resources.pak and icudtl.dat.
+   Its own command line gets --no-sandbox (prx cannot give it the setuid chrome-sandbox or user namespaces) and the
+   PRX_CHROMIUM_FLAGS tokens. Child processes (--type=...), version queries and helper binaries get nothing. */
+#define CHR_MIN_BYTES (16L*1024*1024)
+#define CHR_MAX_FLAGS 32
+/* length of the switch name of a command-line argument: the part before '=' */
+static size_t flag_name_len(const char*s) {
+    size_t n = 0;
+    while (s[n] && s[n] != '=') n++;
+    return n;
+}
+/* do two arguments name the same switch (--use-angle=vulkan and --use-angle=swiftshader do) */
+static int same_flag(const char*x, const char*y) {
+    size_t n = flag_name_len(x);
+    return n == flag_name_len(y) && memcmp(x, y, n) == 0;
+}
+/* arguments that make the program a child process or a query: no injection at all */
+static int chr_no_inject_arg(const char*s) {
+    if (strncmp(s, "--type=", 7) == 0) return 1;
+    return strcmp(s, "--version") == 0 || strcmp(s, "-v") == 0 || strcmp(s, "-V") == 0 || strcmp(s, "--help") == 0 || strcmp(s, "-h") == 0 || strcmp(s, "--product-version") == 0;
+}
+/* the program's own command line already picks the GPU mode */
+static int chr_gpu_override(const char*s) {
+    return same_flag(s, "--disable-gpu") || same_flag(s, "--in-process-gpu") || same_flag(s, "--use-gl") || same_flag(s, "--use-angle");
+}
+/* a PRX_CHROMIUM_FLAGS token that is dropped when the command line overrides the GPU mode */
+static int chr_gpu_flag(const char*s) {
+    static const char*const names[] = {"--use-gl", "--use-angle", "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader", "--disable-gpu"};
+    for (size_t i = 0; i<sizeof names/sizeof names[0]; i++) if (same_flag(s, names[i])) return 1;
+    return strcmp(s, "--enable-features=Vulkan") == 0;
+}
+/* is switch s already on the command line [1, end) or in the queue inj */
+static int chr_dup(char*const*av, int end, const char*const*inj, int ni, const char*s) {
+    for (int i = 1; i<end; i++) if (same_flag(av[i], s)) return 1;
+    for (int i = 0; i<ni; i++) if (same_flag(inj[i], s)) return 1;
+    return 0;
+}
+/* helper binaries that must never get the flags (the main program is then never confused with them) */
+static int chr_helper_name(const char*bn) {
+    static const char*const names[] = {"chrome-sandbox", "chrome_crashpad_handler", "chrome-management-service", "nacl_helper", "nacl_helper_bootstrap", "mksnapshot"};
+    for (size_t i = 0; i<sizeof names/sizeof names[0]; i++) if (strcmp(bn, names[i]) == 0) return 1;
+    return strncmp(bn, "xdg-", 4) == 0;
+}
+/* does dir/name exist (dl bytes of dir, without a trailing '/') */
+static int chr_has_file(const char*dir, size_t dl, const char*name) {
+    char p[PM];
+    size_t nl = strlen(name);
+    if (dl+1+nl >= sizeof p) return 0;
+    memcpy(p, dir, dl);
+    p[dl] = '/';
+    memcpy(p+dl+1, name, nl+1);
+    return SC3(N_faccessat, AT_FDCWD, p, 0) == 0;
+}
+/* is the host path h of an ELF of fsz bytes a Chromium/Electron/CEF main binary */
+static int chr_main_binary(const char*h, long fsz) {
+    if (fsz<CHR_MIN_BYTES || !h || h[0] != '/') return 0;
+    const char*bn = base_of(h);
+    if (chr_helper_name(bn)) return 0;
+    size_t dl = (size_t)(bn-h)-1;
+    if (!dl) dl = 1;
+    return chr_has_file(h, dl, "resources.pak") && chr_has_file(h, dl, "icudtl.dat");
+}
+/* replaces the caller's argv (*pav, *pargc) with one carrying the flags: av[0], the flags, then the program's own arguments.
+   Nothing changes when the program is not a main binary, the command line is a child or query, or no flag is
+   left after the duplicate and GPU checks. */
+static void maybe_inject_chromium_flags(struct ar*a, const char*h, long fsz, const char*flags, char***pav, int*pargc) {
+    char**av = *pav;
+    int argc = *pargc, end = 1, ni = 0, has_gpu = 0, has_nosb = 0;
+    const char*inj[CHR_MAX_FLAGS+2];
+    if (!chr_main_binary(h, fsz)) return;
+    while (end<argc && strcmp(av[end], "--") != 0) end++;
+    for (int i = 1; i<end; i++) {
+        if (chr_no_inject_arg(av[i])) return;
+        if (same_flag(av[i], "--no-sandbox")) has_nosb = 1;
+        if (chr_gpu_override(av[i])) has_gpu = 1;
+    }
+    if (!has_nosb) inj[ni++] = "--no-sandbox";
+    if (flags && flags[0]) {
+        const char*p = flags;
+        int nt = 0;
+        while (*p && nt<CHR_MAX_FLAGS) {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+            if (!*p) break;
+            const char*s = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+            nt++;
+            if (s[0] != '-') continue;
+            size_t tl = (size_t)(p-s);
+            char*c = am(a, tl+1);
+            if (!c) return;
+            memcpy(c, s, tl);
+            c[tl] = 0;
+            if ((has_gpu && chr_gpu_flag(c)) || chr_dup(av, end, inj, ni, c)) continue;
+            inj[ni++] = c;
+        }
+    }
+    if (!ni) return;
+    char**nv = am(a, (size_t)(argc+ni+8)*sizeof (char*));
+    if (!nv) return;
+    int k = 0;
+    nv[k++] = av[0];
+    for (int i = 0; i<ni; i++) nv[k++] = (char*) inj[i];
+    for (int i = 1; i<argc; i++) nv[k++] = av[i];
+    nv[k] = NULL;
+    *pav = nv;
+    *pargc = k;
 }
 static int is_user_id_bind(const char*p) {
     if (!p || p[0] != '/') return 0;
@@ -199,12 +341,15 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
     const char*eff_skip = eff_str_val(envp, "PRX_PROOT_SKIP", g_proot_skip);
     const char*eff_rawsys = eff_str_val(envp, "PRX_RAWSYS", g_rawsys);
     int eff_svc = eff_svc_on(envp);
+    /* canonical guest path of gp (symlinks resolved): PRX_SELF_EXE for the started program, so /proc/self/exe names
+       the real file. argv[0] keeps the path as it was asked for. */
+    char canon_gp[PM];
     for (int depth = 0; depth<6; depth++) {
         char*hb = am(a, PM);
         const char*h;
         int from_user_id = 0;
         if (!hb) return (int) fail(ENOMEM);
-        if (tr(AT_FDCWD, gp, hb, 1, &h)<0) return-1;
+        if (tr_canon(AT_FDCWD, gp, hb, 1, &h, canon_gp)<0) return-1;
         if (h == gp) {
             if (!is_user_id_bind(gp)) {
                 *op = h;
@@ -311,6 +456,8 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
             }
             if (ph_heap) free(ph_heap);
         }
+        /* file size for the Chromium probe (SEEK_END; the reads above left the offset anywhere, pread_ ignores it) */
+        long fsz = eff_chromium_compat(envp) ? SC3(N_lseek, fd, 0, 2) : 0;
         sc(N_close, fd, 0, 0, 0, 0, 0);
         /* proot is on for this program: PRX_PROOT set, no QEMU, not in PRX_PROOT_SKIP (matched on the host path too) */
         int proot_active = (eff_proot[0] && !g_qemu[0] && !proot_list_match(eff_skip, gp, h));
@@ -373,11 +520,12 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
                 *oa = av;
             }
             exec_cred_prepare(h);
-            *oe = mkenv(a, envp, 0, gp);
+            *oe = mkenv(a, envp, 0, canon_gp);
             return*oe ? 0 : (int) fail(ENOMEM);
         case EXEC_SHIM:
         case EXEC_SVCPATCH: {
             /* dynamic program: its loader runs it with the shim (the svcpatch child side is in svcpatch.h) */
+            if (eff_chromium_compat(envp)) maybe_inject_chromium_flags(a, h, fsz, eff_chromium_flags(envp), &av, &argc);
             const char*lh = eout.lh;
             char**nv = am(a, (size_t)(argc+8)*sizeof (char*));
             if (!nv) return (int) fail(ENOMEM);
@@ -386,7 +534,7 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
             if (g_qemu[0]) nv[k++] = (char*) g_qemu;
             nv[k++] = (char*) lh;
             nv[k++] = "--library-path";
-            nv[k++] = (char*) build_libpath(a, rpbuf);
+            nv[k++] = (char*) build_libpath(a, rpbuf, h);
             if (!g_noargv0) {
                 nv[k++] = "--argv0";
                 nv[k++] = av[0];
@@ -397,7 +545,7 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
             *op = g_qemu[0] ? g_qemu : lh;
             *oa = nv;
             exec_cred_prepare(h);
-            *oe = mkenv(a, envp, 0, gp);
+            *oe = mkenv(a, envp, 0, canon_gp);
             return*oe ? 0 : (int) fail(ENOMEM);
         }
         }
@@ -491,7 +639,7 @@ static int exec_fd(int dirfd, char*const argv[], char*const envp[], int flags) {
                 int k = 0;
                 nv[k++] = (char*) lh;
                 nv[k++] = "--library-path";
-                nv[k++] = (char*) build_libpath(&a, rpbuf);
+                nv[k++] = (char*) build_libpath(&a, rpbuf, NULL);
                 if (!g_noargv0) {
                     nv[k++] = "--argv0";
                     nv[k++] = argc ? argv[0] : fp;

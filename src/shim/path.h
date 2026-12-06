@@ -226,17 +226,28 @@ static int canon(const char*gin, char*res, int follow, int*bind) {
     *bind = in_bind(res);
     return 0;
 }
-static int tr(int dfd, const char*in, char*buf, int follow, const char**out) {
+/* tr_canon: tr(), plus gout (when not NULL) receives the canonical guest path: the guest path with its symlinks
+   resolved, i.e. what /proc/self/exe names for a program started through in. Unchanged input when no translation
+   happens. exec.h uses it for PRX_SELF_EXE; the host path stays in buf/out as before. */
+static int tr_canon(int dfd, const char*in, char*buf, int follow, const char**out, char*gout) {
     *out = in;
+    if (gout) gout[0] = 0;
     if (!g_inited) prx_early();
-    if (!g_rl || !in || !*in) return 0;
+    if (!g_rl || !in || !*in) {
+        if (gout && in) copyval(gout, PM, in);
+        return 0;
+    }
     if (g_self_exe[0] && follow && is_proc_exe(in)) in = g_self_exe;
     char g[PM], res[PM];
     int bind;
     int m = mkabs(dfd, in, g);
-    if (m>0) return 0;
+    if (m>0) {
+        if (gout) copyval(gout, PM, in);
+        return 0;
+    }
     if (m<0) return-1;
     if (canon(g, res, follow, &bind)<0) return-1;
+    if (gout) copyval(gout, PM, res);
     size_t rl = strlen(res);
     if (bind) {
         if (bind_to_host(bind-1, res, buf)<0) return-1;
@@ -251,5 +262,8 @@ static int tr(int dfd, const char*in, char*buf, int follow, const char**out) {
     }
     *out = buf;
     return 0;
+}
+static int tr(int dfd, const char*in, char*buf, int follow, const char**out) {
+    return tr_canon(dfd, in, buf, follow, out, NULL);
 }
 #define TR1(dfd,p,fl) char b1_[PM];const char*h1;if(tr((dfd),(p),b1_,(fl),&h1)<0)return-1;
