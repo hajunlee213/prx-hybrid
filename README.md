@@ -121,6 +121,8 @@ Always pass `--sha256`; without it the archive's integrity is not verified. See 
 | `PRX_RAWSYS` | Colon list of guest paths or names of programs that make raw syscalls. One list, merged from the built-in preset `bun:uv:uvx:ruff:mise`, `${XDG_CONFIG_HOME:-~/.config}/prx/rawsys.conf` (one name or path per line, `#` starts a comment), the inherited value and `-e PRX_RAWSYS=...`. `-e PRX_RAWSYS=` (empty) clears the list for that session. On aarch64 these run with svcpatch; otherwise under proot, fully traced, when proot is available. |
 | `PRX_RAWSYS_PRESET` | `0` leaves out the built-in `PRX_RAWSYS` preset. Default `1`. |
 | `PRX_SVCPATCH` | A switch, not a list. `0` turns svcpatch off, so `PRX_RAWSYS` programs go to proot instead. `list` keeps svcpatch for `PRX_RAWSYS` programs only (no detection from the binary). Default `1`: the list plus detection. |
+| `PRX_CHROMIUM_COMPAT` | `0` disables automatic `--no-sandbox` and `PRX_CHROMIUM_FLAGS` injection for Chromium/Electron/CEF main binaries (detected by sibling `resources.pak` + `icudtl.dat` and ELF size ≥ 16 MiB). Default `1`. |
+| `PRX_CHROMIUM_FLAGS` | Space-separated extra flags (up to 32) injected into detected Chromium/Electron/CEF main binaries (skipping duplicates, child `--type=*` processes, `--version`/`--help`, helper binaries, and GPU flags when the command line overrides GPU mode). |
 | `PRX_NO_ARGV0` | `1` never passes `--argv0` to the loader (auto-detected for glibc < 2.33). |
 | `PRX_KEEP` | `1` leaves guest processes running after `prx login` exits. |
 | `PEMU_JIT` | `0` disables the pemu JIT (pass with `-e PEMU_JIT=0`). |
@@ -196,6 +198,9 @@ If a prx-open daemon socket exists, `prx login` binds its directory into the gue
 
 ### Unreleased
 
+- **Fixed:** `/proc/self/exe` (`PRX_SELF_EXE`) now resolves symlinks to the canonical guest path while preserving `argv[0]`, fixing resource lookups (such as Chromium/Electron `icudtl.dat`) for symlink-invoked programs (issue #3).
+- **Fixed:** `libpath-<name>` cache (format `# prx-libpath-v2`, old caches rebuilt automatically) excludes non-ELF `.so` text stubs (such as Electron `resources/hidden-gpu-drivers`) and app-private Chromium/Electron bundle directories (`resources.pak`/`icudtl.dat`); `build_libpath` expands `$ORIGIN`/`${ORIGIN}` in `DT_RUNPATH`/`DT_RPATH`.
+- **Added:** automatic Chromium/Electron/CEF compatibility in the shim (`PRX_CHROMIUM_COMPAT`, default `1`; `PRX_CHROMIUM_FLAGS`): detected main binaries automatically receive `--no-sandbox` and optional session flags without per-app wrappers or `.desktop` edits (issue #3).
 - **Fixed:** shim `capget()` answers libcap-ng's version probe (`hdr.version` 0) like the kernel. `dbus-daemon --system` under fake root failed with "Failed to drop capabilities: Success".
 - **Changed:** shim maps SO_PEERCRED to the peer's prx identity (fake root 0/0, `--no-root-id` virtual ids, host ids for non-prx peers), read from the peer's exec-time environment. One D-Bus bus now accepts fake-root, `--no-root-id` and `sudo` clients; before, a client whose mode differed from the bus was rejected.
 - **Fixed:** shim resends a message without a forged SCM_CREDENTIALS under `--no-root-id` too (it did so only under fake root). GDBus clients running as a service user (polkitd) could not reach the system bus.

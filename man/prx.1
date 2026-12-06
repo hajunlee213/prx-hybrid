@@ -213,6 +213,21 @@ has a raw \fBsvc #0\fR with a statically known path-syscall number (detected
 by the scan described in NOTES). \fB\-e PRX_SVCPATCH=0\fR and
 \fB\-e PRX_SVCPATCH=list\fR work too.
 .TP
+.B PRX_CHROMIUM_COMPAT
+Set to 0 to disable automatic \fB\-\-no\-sandbox\fR and \fBPRX_CHROMIUM_FLAGS\fR
+injection for detected Chromium/Electron/CEF main binaries (dynamic ELF of at
+least 16 MiB with sibling \fIresources.pak\fR and \fIicudtl.dat\fR). Default 1.
+Child processes (\fB\-\-type=\fR...), \fB\-\-version\fR/\fB\-\-help\fR queries
+and helper binaries (\fBchrome_crashpad_handler\fR, \fBchrome-sandbox\fR, etc.)
+are never modified.
+.TP
+.B PRX_CHROMIUM_FLAGS
+Space-separated extra flags (at most 32) injected after \fIargv[0]\fR on
+detected Chromium/Electron/CEF main binaries when \fBPRX_CHROMIUM_COMPAT\fR is
+enabled. Duplicate switches are skipped, and GPU-related flags are omitted when
+the command line explicitly overrides GPU mode (\fB\-\-disable\-gpu\fR,
+\fB\-\-use\-gl=\fR..., \fB\-\-use\-angle=\fR..., \fB\-\-in\-process\-gpu\fR).
+.TP
 .B PRX_OPEN_AUTO
 Desktop integration (optional). Set to 0 to disable automatically binding the
 host \fBprx-open\fR socket directory into \fI/tmp/prx-open\fR and
