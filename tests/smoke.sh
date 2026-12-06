@@ -21,6 +21,7 @@ unset PRX_HOME XDG_DATA_HOME
 export XDG_CONFIG_HOME="$T/xdg"
 unset PRX_KEEP PRX_QEMU PRX_PROOT PRX_PROOT_FORCE PRX_PROOT_SKIP PROOT_TMP_DIR PRX_PROOT_ESCAPE
 unset PRX_RAWSYS PRX_RAWSYS_PRESET PRX_SVCPATCH PRX_SVCPATCH_DEBUG
+unset PRX_CHROMIUM_COMPAT PRX_CHROMIUM_FLAGS
 pass=0
 ok()   { pass=$((pass+1)); echo "ok   - $1"; }
 fail() { echo "FAIL - $1" >&2; exit 1; }
@@ -29,7 +30,7 @@ bash -n "$PRX" && ok "bash -n prx"
 [ "$("$PRX" --version)" = "prx $(sed -n 's/^PRX_VERSION=//p' "$PRX")" ] && ok "--version"
 "$PRX" help | grep -q 'prx install NAME' && ok "help"
 [ "$("$PRX" -V)" = "$("$PRX" --version)" ] && [ "$("$PRX" version)" = "$("$PRX" --version)" ] && ok "-V and version match --version"
-for w in PRX_KEEP PRX_QEMU=pemu PEMU_JIT PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR '\-\-sha256' '\-\-no-root-id' '\-\-no-seccomp' PRX_SECCOMP PRX_SHIM_CFLAGS '\-\-trace' '\-V' PRX_PROOT_ESCAPE proot-prx PRX_SVCPATCH PRX_RAWSYS PRX_RAWSYS_PRESET PRX_PROOT_FORCE; do
+for w in PRX_KEEP PRX_QEMU=pemu PEMU_JIT PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR '\-\-sha256' '\-\-no-root-id' '\-\-no-seccomp' PRX_SECCOMP PRX_SHIM_CFLAGS '\-\-trace' '\-V' PRX_PROOT_ESCAPE proot-prx PRX_SVCPATCH PRX_RAWSYS PRX_RAWSYS_PRESET PRX_PROOT_FORCE PRX_CHROMIUM_COMPAT PRX_CHROMIUM_FLAGS; do
   "$PRX" help | grep -q -e "$w" || fail "help does not mention $w"
 done
 ok "help documents every option and environment variable"
@@ -808,6 +809,118 @@ esc_run PRX_PROOT_ESCAPE=1 PRX_LOADER= -- 'exec /opt/prx-esc/static-x' || true
 if [ -f "$EDUMP" ] && grep -q "^ENV PRX_ESC_LOADER=$ESC_GR/.*ld-linux" "$EDUMP"; then ok "escape loader falls back to the trampoline's PT_INTERP"; else fail "escape loader falls back to the trampoline's PT_INTERP"; fi
 else
 ok "proot escape, shim side: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
+fi
+
+# ---- issue #3: generic app compatibility (/proc/self/exe, libpath cache, Chromium layer, $ORIGIN) -------------
+# Real glibc programs through the real shim, as the escape checks above do. PRX_TEST_GLIBC_ROOTFS is only read; all
+# test files live under $IG or are bound into the guest with PRX_BIND. tests/dynargs.c (freestanding, aarch64) prints
+# exe=, arg= and env= lines. aarch64 only: it needs a compiler that targets aarch64 GNU with lld.
+ISS_GR="${PRX_TEST_GLIBC_ROOTFS:-}"
+if [ -n "$ISS_GR" ] && [ -d "$ISS_GR" ] && [ "$(uname -m)" = aarch64 ] && [ -f "$SHIMSO" ] && [ -n "$CCB" ]; then
+ISS_GR="$(readlink -f "$ISS_GR")"
+IG="$T/iss"; rm -rf "$IG"; mkdir -p "$IG"
+ISS_LD="$ISS_GR/lib/ld-linux-aarch64.so.1"; [ -e "$ISS_LD" ] || ISS_LD="$ISS_GR/lib64/ld-linux-aarch64.so.1"
+ISS_LIBC="$ISS_GR/usr/lib/aarch64-linux-gnu/libc.so.6"; [ -e "$ISS_LIBC" ] || ISS_LIBC="$ISS_GR/lib/aarch64-linux-gnu/libc.so.6"
+[ -e "$ISS_LD" ] && [ -e "$ISS_LIBC" ] || fail "issue3 checks: rootfs lacks the aarch64 loader or libc.so.6"
+ISS_LD="$(readlink -f "$ISS_LD")"; ISS_LIBC="$(readlink -f "$ISS_LIBC")"
+ISS_LP="$ISS_GR/usr/lib/aarch64-linux-gnu:$ISS_GR/lib/aarch64-linux-gnu"
+ISS_PL="$IG/ld-patched"
+"$HOME/.local/share/prx/lib/ldpatch" "$ISS_LD" "$ISS_PL" >/dev/null || fail "issue3 checks: patch the loader"
+ISS_CC=("$CCB" --target=aarch64-linux-gnu -O1 -fno-builtin -fno-stack-protector -ffreestanding -nostdlib -fuse-ld=lld -Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1 -Wl,--no-as-needed)
+"${ISS_CC[@]}" -o "$IG/dynargs" "$HERE/tests/dynargs.c" "$ISS_LIBC" 2>"$IG/cc.err" || { cat "$IG/cc.err" >&2; fail "issue3 checks: build tests/dynargs.c"; }
+printf 'int iss_origin_marker = 1;\n' > "$IG/origin.c"
+"$CCB" --target=aarch64-linux-gnu -O1 -fno-builtin -ffreestanding -nostdlib -fuse-ld=lld -shared -Wl,-soname,libissorigin.so -o "$IG/libissorigin.so" "$IG/origin.c" 2>"$IG/cc.err" || { cat "$IG/cc.err" >&2; fail "issue3 checks: build the \$ORIGIN fixture library"; }
+"${ISS_CC[@]}" -o "$IG/origin-prog" "$HERE/tests/dynargs.c" "$ISS_LIBC" "$IG/libissorigin.so" '-Wl,-rpath,$ORIGIN/lib-origin' 2>"$IG/cc.err" || { cat "$IG/cc.err" >&2; fail "issue3 checks: build the \$ORIGIN program"; }
+# the guest tree: the real file behind a symlink, a Chromium bundle (17 MiB sparse main binary, a crashpad helper)
+# and a program whose RUNPATH is $ORIGIN/lib-origin
+mkdir -p "$IG/bind/test-app" "$IG/bind/links" "$IG/bind/chrome" "$IG/bind/origin/lib-origin"
+cp "$IG/dynargs" "$IG/bind/test-app/real-exe"
+ln -s ../lib/test-app/real-exe "$IG/bind/links/test-exe-link"
+cp "$IG/dynargs" "$IG/bind/chrome/mock-chrome" && truncate -s 17M "$IG/bind/chrome/mock-chrome"
+cp "$IG/dynargs" "$IG/bind/chrome/chrome_crashpad_handler"
+: > "$IG/bind/chrome/resources.pak"
+: > "$IG/bind/chrome/icudtl.dat"
+ln -s ../../opt/mock-chrome/mock-chrome "$IG/bind/links/mock-chrome-link"
+cp "$IG/origin-prog" "$IG/bind/origin/prog"
+cp "$IG/libissorigin.so" "$IG/bind/origin/lib-origin/libissorigin.so"
+ISS_BINDS="/usr/lib/test-app=$IG/bind/test-app:/usr/bin/test-exe-link=$IG/bind/links/test-exe-link:/usr/bin/mock-chrome-link=$IG/bind/links/mock-chrome-link:/opt/mock-chrome=$IG/bind/chrome:/opt/origin-app=$IG/bind/origin"
+iss_run() {  # CMD [NAME=VAL ...]: CMD as one glibc process, started the way the shim starts one (test binds in PRX_BIND)
+local cmd="$1"; shift
+env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  "PRX_ROOTFS=$ISS_GR" "PRX_SHIM=$SHIMSO" "LD_PRELOAD=$SHIMSO" "PRX_LIBPATH=$ISS_LP" \
+  "PRX_LOADER=$ISS_PL" PRX_SECCOMP=1 GLIBC_TUNABLES=glibc.pthread.rseq=0 "PRX_BIND=$ISS_BINDS" \
+  ${@+"$@"} "$ISS_PL" --library-path "$ISS_LP" "$ISS_GR/usr/bin/bash" -c "$cmd"
+}
+iss_exe() { sed -n 's/^exe=//p' "$1" | head -n 1; }
+iss_arg() { sed -n 's/^arg=//p' "$1"; }
+iss_check() {  # NAME FILE ARG...: the program's arg= lines are exactly ARG...
+local name="$1" f="$2"; shift 2
+if [ "$(iss_arg "$f")" = "$(printf '%s\n' ${@+"$@"})" ]; then ok "$name"; else cat "$f" >&2; fail "$name"; fi
+}
+
+# symlinked program: /proc/self/exe names the real file, argv[0] keeps the link
+iss_run 'exec /usr/bin/test-exe-link hi' > "$IG/o1" 2>&1 || true
+if [ "$(iss_exe "$IG/o1")" = /usr/lib/test-app/real-exe ]; then ok "symlinked program: /proc/self/exe is the real file"; else cat "$IG/o1" >&2; fail "symlinked program: /proc/self/exe is the real file"; fi
+iss_check "symlinked program: argv[0] keeps the link path" "$IG/o1" /usr/bin/test-exe-link hi
+
+# Chromium main binary: --no-sandbox in front of the program's own arguments, then PRX_CHROMIUM_FLAGS
+iss_run 'exec /opt/mock-chrome/mock-chrome --probe' > "$IG/c1" 2>&1 || true
+iss_check "Chromium: --no-sandbox is added" "$IG/c1" /opt/mock-chrome/mock-chrome --no-sandbox --probe
+iss_run 'exec /opt/mock-chrome/mock-chrome --probe' PRX_CHROMIUM_FLAGS='--test-type --use-gl=angle --use-angle=vulkan' > "$IG/c2" 2>&1 || true
+iss_check "Chromium: PRX_CHROMIUM_FLAGS tokens are added" "$IG/c2" /opt/mock-chrome/mock-chrome --no-sandbox --test-type --use-gl=angle --use-angle=vulkan --probe
+iss_run 'exec /opt/mock-chrome/mock-chrome --type=renderer' PRX_CHROMIUM_FLAGS='--test-type' > "$IG/c3" 2>&1 || true
+iss_check "Chromium: a --type= child gets no flags" "$IG/c3" /opt/mock-chrome/mock-chrome --type=renderer
+iss_run 'exec /opt/mock-chrome/mock-chrome --version' PRX_CHROMIUM_FLAGS='--test-type' > "$IG/c4" 2>&1 || true
+iss_check "Chromium: --version gets no flags" "$IG/c4" /opt/mock-chrome/mock-chrome --version
+iss_run 'exec /opt/mock-chrome/mock-chrome --disable-gpu' PRX_CHROMIUM_FLAGS='--test-type --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist --enable-features=Vulkan' > "$IG/c5" 2>&1 || true
+iss_check "Chromium: GPU flags are left out when the command line sets --disable-gpu" "$IG/c5" /opt/mock-chrome/mock-chrome --no-sandbox --test-type --disable-gpu
+iss_run 'exec /opt/mock-chrome/mock-chrome --no-sandbox --use-angle=swiftshader' PRX_CHROMIUM_FLAGS='--test-type --use-gl=angle --use-angle=vulkan' > "$IG/c6" 2>&1 || true
+iss_check "Chromium: the user's --use-angle and --no-sandbox are kept, nothing repeated" "$IG/c6" /opt/mock-chrome/mock-chrome --test-type --no-sandbox --use-angle=swiftshader
+iss_run 'exec /opt/mock-chrome/mock-chrome --probe' PRX_CHROMIUM_COMPAT=0 PRX_CHROMIUM_FLAGS='--test-type' > "$IG/c7" 2>&1 || true
+iss_check "Chromium: PRX_CHROMIUM_COMPAT=0 turns the layer off" "$IG/c7" /opt/mock-chrome/mock-chrome --probe
+iss_run 'exec /opt/mock-chrome/chrome_crashpad_handler --probe' PRX_CHROMIUM_FLAGS='--test-type' > "$IG/c8" 2>&1 || true
+iss_check "Chromium: a crashpad helper in the same bundle gets no flags" "$IG/c8" /opt/mock-chrome/chrome_crashpad_handler --probe
+iss_run 'exec /usr/bin/mock-chrome-link --probe' > "$IG/c9" 2>&1 || true
+if [ "$(iss_exe "$IG/c9")" = /opt/mock-chrome/mock-chrome ]; then ok "Chromium: a symlink to the main binary reports the real file"; else cat "$IG/c9" >&2; fail "Chromium: a symlink to the main binary reports the real file"; fi
+iss_check "Chromium: a symlink to the main binary gets --no-sandbox" "$IG/c9" /usr/bin/mock-chrome-link --no-sandbox --probe
+
+# \$ORIGIN in RUNPATH: the bundled library loads from the program's own directory (the shim's expansion; glibc drops
+# a --library-path entry that repeats the RUNPATH directory, so the loaded library is the observable result)
+iss_run 'exec /opt/origin-app/prog' LD_DEBUG=libs > "$IG/o10" 2>&1 || true
+if grep -qF "calling init: $IG/bind/origin/lib-origin/libissorigin.so" "$IG/o10" && grep -qxF 'exe=/opt/origin-app/prog' "$IG/o10"; then ok "\$ORIGIN in RUNPATH: the bundled library loads from the program's own directory"; else cat "$IG/o10" >&2; fail "\$ORIGIN in RUNPATH: the bundled library loads from the program's own directory"; fi
+
+# login: libpath cache (version header, Electron/Chromium bundle and GPU stub directories and text-only .so
+# directories left out, an older cache rebuilt), the initial shell's /proc/self/exe, and the Chromium variables
+ISS_LPN=iss-lp; ISS_LPT="$IG/lp"
+mkdir -p "$ISS_LPT/lib" "$ISS_LPT/usr/bin" "$ISS_LPT/usr/lib/aarch64-linux-gnu" "$ISS_LPT/etc" \
+  "$ISS_LPT/usr/lib/fake-app/resources/hidden-gpu-drivers" "$ISS_LPT/usr/lib/fake-electron" \
+  "$ISS_LPT/usr/lib/fake-stub" "$ISS_LPT/usr/lib/fake-ok"
+cp -L "$ISS_LD" "$ISS_LPT/lib/ld-linux-aarch64.so.1"
+cp -L "$ISS_LIBC" "$ISS_LPT/usr/lib/aarch64-linux-gnu/libc.so.6"
+cp "$IG/dynargs" "$ISS_LPT/usr/bin/bash"
+echo 'PRETTY_NAME="prx issue3 test"' > "$ISS_LPT/etc/os-release"
+printf 'text stub\n' > "$ISS_LPT/usr/lib/fake-app/resources/hidden-gpu-drivers/libvulkan_freedreno.so"
+: > "$ISS_LPT/usr/lib/fake-electron/resources.pak"
+: > "$ISS_LPT/usr/lib/fake-electron/icudtl.dat"
+cp -L "$ISS_LD" "$ISS_LPT/usr/lib/fake-electron/libfake.so"
+printf 'text stub\n' > "$ISS_LPT/usr/lib/fake-stub/libstub.so"
+cp -L "$ISS_LD" "$ISS_LPT/usr/lib/fake-ok/libok.so"
+tar -C "$ISS_LPT" -czf "$IG/lp.tgz" . && "$PRX" install "$ISS_LPN" "$IG/lp.tgz" >/dev/null 2>&1 || fail "issue3 checks: install the login rootfs"
+ISS_LPC="$HOME/.local/share/prx/lib/libpath-$ISS_LPN"
+"$PRX" login "$ISS_LPN" -- x > "$IG/lp1" 2>&1 || true
+if [ "$(head -n 1 "$ISS_LPC" 2>/dev/null)" = "# prx-libpath-v2" ]; then ok "libpath cache starts with the version header"; else cat "$IG/lp1" >&2; fail "libpath cache starts with the version header"; fi
+if grep -q '/usr/lib/fake-ok$' "$ISS_LPC" && grep -q '/usr/lib/aarch64-linux-gnu$' "$ISS_LPC" && ! grep -q -e fake-electron -e hidden-gpu-drivers -e fake-stub "$ISS_LPC"; then ok "libpath cache leaves out Electron bundles, GPU stub dirs and text-only .so dirs"; else cat "$ISS_LPC" >&2; fail "libpath cache leaves out Electron bundles, GPU stub dirs and text-only .so dirs"; fi
+printf '%s\n' "$ISS_LPT/usr/lib/fake-electron" > "$ISS_LPC"
+"$PRX" login "$ISS_LPN" -- x > "$IG/lp2" 2>&1 || true
+if [ "$(head -n 1 "$ISS_LPC" 2>/dev/null)" = "# prx-libpath-v2" ] && ! grep -q fake-electron "$ISS_LPC"; then ok "an older libpath cache is rebuilt on login"; else cat "$ISS_LPC" >&2; fail "an older libpath cache is rebuilt on login"; fi
+if grep -qxF 'exe=/usr/bin/bash' "$IG/lp1"; then ok "login: the initial shell's /proc/self/exe is the real file (/usr/bin/bash)"; else cat "$IG/lp1" >&2; fail "login: the initial shell's /proc/self/exe is the real file (/usr/bin/bash)"; fi
+PRX_CHROMIUM_COMPAT=0 PRX_CHROMIUM_FLAGS='--test-type --use-gl=angle' "$PRX" login "$ISS_LPN" -- x > "$IG/lp3" 2>&1 || true
+if grep -qxF 'env=PRX_CHROMIUM_COMPAT=0' "$IG/lp3" && grep -qxF 'env=PRX_CHROMIUM_FLAGS=--test-type --use-gl=angle' "$IG/lp3"; then ok "login passes PRX_CHROMIUM_COMPAT and PRX_CHROMIUM_FLAGS to the guest"; else cat "$IG/lp3" >&2; fail "login passes PRX_CHROMIUM_COMPAT and PRX_CHROMIUM_FLAGS to the guest"; fi
+PRX_CHROMIUM_FLAGS=from-host "$PRX" login "$ISS_LPN" -e PRX_CHROMIUM_FLAGS=from-e -- x > "$IG/lp4" 2>&1 || true
+if grep -qxF 'env=PRX_CHROMIUM_FLAGS=from-e' "$IG/lp4" && ! grep -q from-host "$IG/lp4"; then ok "login: -e PRX_CHROMIUM_FLAGS wins over the caller's value"; else cat "$IG/lp4" >&2; fail "login: -e PRX_CHROMIUM_FLAGS wins over the caller's value"; fi
+"$PRX" remove "$ISS_LPN" >/dev/null 2>&1 || true
+else
+ok "issue3 checks: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
 fi
 
 "$PRX" remove pn >/dev/null 2>&1 || true
