@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="card" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4f55b8"/>
+      <stop offset="1" stop-color="#2b2f63"/>
+    </linearGradient>
+  </defs>
+  <!-- rounded card: indigo to slate, readable on light and dark panels -->
+  <rect x="8" y="8" width="112" height="112" rx="26" ry="26" fill="url(#card)"/>
+  <!-- 2x2 app grid -->
+  <g fill="#ffffff">
+    <rect x="28" y="28" width="34" height="34" rx="9" ry="9"/>
+    <rect x="66" y="28" width="34" height="34" rx="9" ry="9" fill-opacity="0.82"/>
+    <rect x="28" y="66" width="34" height="34" rx="9" ry="9" fill-opacity="0.82"/>
+    <rect x="66" y="66" width="34" height="34" rx="9" ry="9" fill-opacity="0.6"/>
+  </g>
+  <!-- launch badge -->
+  <circle cx="98" cy="98" r="15" fill="#22c55e" stroke="#ffffff" stroke-width="4"/>
+  <path d="M93 90 L104 98 L93 106 Z" fill="#ffffff"/>
+</svg>

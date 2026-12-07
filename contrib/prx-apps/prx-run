@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# prx-run: run a guest GUI app in a prx container on the native Termux X11/XFCE desktop.
+#
+# All apps started through prx-run get the same environment as xfce-session-start and share
+# one persistent session D-Bus (and therefore one unlocked gnome-keyring "Default_Keyring").
+# Host-side only; refuses to run inside a prx container.
+#
+# Usage: prx-run [options] [--] command [args...]
+#        prx-run --dbus-ensure | --dbus-status | --dbus-stop
+set -u
+
+die() { echo "prx-run: $*" >&2; exit 1; }
+
+if [ -n "${PRX_ROOTFS:-}" ] || [ -n "${PRX_SESSION:-}" ]; then
+  die "refusing to run inside a prx container (PRX_ROOTFS/PRX_SESSION is set)"
+fi
+
+# Optional user configuration (plain KEY=VALUE shell assignments; sourced when readable).
+# Environment variables win over the file: save the ones that are set, source, then restore them.
+PRX_APPS_CONF="${PRX_APPS_CONF:-$HOME/.config/prx-apps.conf}"
+if [ -r "$PRX_APPS_CONF" ]; then
+  _prx_keep=""
+  for _prx_v in PRX_APP_DISTRO PRX_APP_LANG PRX_APP_LC_ALL PRX_BIN PRX_HOME; do
+    if [ "${!_prx_v+set}" = set ]; then
+      _prx_keep="$_prx_keep $_prx_v"
+      eval "_prx_saved_$_prx_v=\${$_prx_v}"
+    fi
+  done
+  # shellcheck disable=SC1090
+  . "$PRX_APPS_CONF"
+  for _prx_v in $_prx_keep; do
+    eval "$_prx_v=\${_prx_saved_$_prx_v}"
+  done
+  unset _prx_keep _prx_v
+fi
+
+PFX="${PREFIX:-/data/data/com.termux/files/usr}"
+DISTRO="${PRX_APP_DISTRO:-debian}"
+PRX_HOME="${PRX_HOME:-$HOME/.local/share/prx}"
+if [ -z "${PRX_BIN:-}" ]; then
+  if [ -x "$HOME/.local/bin/prx" ]; then
+    PRX_BIN="$HOME/.local/bin/prx"
+  else
+    PRX_BIN="$(command -v prx 2>/dev/null || true)"
+  fi
+fi
+APP_LANG="${PRX_APP_LANG:-ko_KR.UTF-8}"
+APP_LC_ALL="${PRX_APP_LC_ALL:-${PRX_APP_LANG:-ko_KR.UTF-8}}"
+NOGPU="${PRX_NOGPU:-0}"
+USE_DBUS=1
+ACTION=run
+DBUS_SOCK_GUEST=/tmp/xdg/prx-run-dbus.sock
+DBUS_PID_GUEST=/tmp/xdg/prx-run-dbus.pid
+
+usage() {
+  cat <<'EOF'
+prx-run - run a prx guest GUI app on the host XFCE desktop with a shared session D-Bus
+
+Usage:
+  prx-run [options] [--] command [args...]
+
+Options:
+  --distro NAME     container to use (default: $PRX_APP_DISTRO or debian)
+  --nogpu           software rendering (same as PRX_NOGPU=1)
+  --no-dbus         do not use the shared session D-Bus
+  --dbus-ensure     start the shared D-Bus if needed, then exit 0
+  --dbus-status     print shared D-Bus status; exit 0 if running, 1 if stopped
+  --dbus-stop       stop the shared D-Bus and remove its socket/pidfile
+  -h, --help        show this help
+
+Config: ${PRX_APPS_CONF:-~/.config/prx-apps.conf} (PRX_APP_DISTRO, PRX_APP_LANG, PRX_APP_LC_ALL,
+PRX_APP_EXTRA_BINDS=("/host:/guest"), PRX_BIN, PRX_HOME).
+EOF
+}
+
+# ---- argument parsing -------------------------------------------------------
+CMD=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --distro)      [ $# -ge 2 ] || die "--distro needs a name"; DISTRO="$2"; shift 2 ;;
+    --distro=*)    DISTRO="${1#--distro=}"; shift ;;
+    --nogpu)       NOGPU=1; shift ;;
+    --no-dbus)     USE_DBUS=0; shift ;;
+    --dbus-ensure) ACTION=dbus-ensure; shift ;;
+    --dbus-status) ACTION=dbus-status; shift ;;
+    --dbus-stop)   ACTION=dbus-stop; shift ;;
+    -h|--help)     usage; exit 0 ;;
+    --)            shift; CMD=("$@"); break ;;
+    -*)            die "unknown option: $1 (see --help)" ;;
+    *)             CMD=("$@"); break ;;
+  esac
+done
+
+ROOTFS="$PRX_HOME/rootfs/$DISTRO"
+SOCK_HOST="$ROOTFS$DBUS_SOCK_GUEST"
+PID_HOST="$ROOTFS$DBUS_PID_GUEST"
+LOCK_HOST="$ROOTFS/tmp/xdg/prx-run-dbus.lock"
+
+# X11 socket directory: prefer Termux's /tmp, then the system one.
+X11_SOCK_DIR=""
+if [ -d "$PFX/tmp/.X11-unix" ]; then
+  X11_SOCK_DIR="$PFX/tmp/.X11-unix"
+elif [ -d /tmp/.X11-unix ]; then
+  X11_SOCK_DIR=/tmp/.X11-unix
+fi
+
+# ---- shared D-Bus -----------------------------------------------------------
+dbus_alive() {
+  [ -S "$SOCK_HOST" ] && [ -r "$PID_HOST" ] || return 1
+  local pid
+  pid="$(cat "$PID_HOST" 2>/dev/null)"
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null
+}
+
+dbus_clean_stale() {
+  rm -f "$SOCK_HOST" "$PID_HOST"
+}
+
+ensure_shared_dbus() {
+  [ -n "$PRX_BIN" ] && [ -x "$PRX_BIN" ] || return 1
+  [ -d "$ROOTFS" ] || return 1
+  dbus_alive && return 0
+
+  mkdir -p "$ROOTFS/tmp/xdg" 2>/dev/null || return 1
+  chmod 700 "$ROOTFS/tmp/xdg" 2>/dev/null || true
+
+  # Portable lock: mkdir is atomic. Retry for up to 3s; reclaim a lock older than 15s.
+  local tries=0 got=0
+  while [ "$tries" -lt 60 ]; do
+    if mkdir "$LOCK_HOST" 2>/dev/null; then got=1; break; fi
+    if [ -d "$LOCK_HOST" ]; then
+      local now mtime
+      now="$(date +%s)"
+      mtime="$(stat -c %Y "$LOCK_HOST" 2>/dev/null || echo "$now")"
+      if [ $((now - mtime)) -gt 15 ]; then
+        rmdir "$LOCK_HOST" 2>/dev/null || true
+        continue
+      fi
+    fi
+    sleep 0.05
+    tries=$((tries + 1))
+  done
+  if [ "$got" -ne 1 ]; then
+    # Could not take the lock; another runner may have just started the bus.
+    local w=0
+    while [ "$w" -lt 60 ]; do dbus_alive && return 0; sleep 0.05; w=$((w + 1)); done
+    return 1
+  fi
+
+  # Inside the lock: re-check, then start the bus.
+  local rc=1
+  if dbus_alive; then
+    rc=0
+  else
+    dbus_clean_stale
+    local dbus_binds=()
+    [ -d "$PFX/tmp/nimf" ] && dbus_binds+=(-b "$PFX/tmp/nimf:/tmp/nimf")
+    [ -n "${X11_SOCK_DIR:-}" ] && [ -d "$X11_SOCK_DIR" ] && dbus_binds+=(-b "$X11_SOCK_DIR:/tmp/.X11-unix")
+
+    # dbus-daemon runs with --nofork so `prx login` stays alive as the session owner: prx_reap()
+    # kills session children when `prx login` exits. Killing the recorded pid reaps dbus and keyring.
+    nohup "$PRX_BIN" login "$DISTRO" --no-root-id -w /root ${dbus_binds[@]+"${dbus_binds[@]}"} -- \
+      env DISPLAY="${DISPLAY:-:0}" HOME=/root LANG="$APP_LANG" LC_ALL="$APP_LC_ALL" \
+      XDG_CURRENT_DESKTOP=XFCE XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR=/tmp/xdg \
+      sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg; rm -f /tmp/xdg/prx-run-dbus.sock; exec dbus-daemon --session --address="unix:path=/tmp/xdg/prx-run-dbus.sock" --nofork --print-pid=3 3>/tmp/xdg/prx-run-dbus.pid' \
+      </dev/null >/dev/null 2>&1 &
+
+    local i=0
+    while [ "$i" -lt 60 ]; do
+      if [ -S "$SOCK_HOST" ] && [ -s "$PID_HOST" ]; then rc=0; break; fi
+      sleep 0.05
+      i=$((i + 1))
+    done
+  fi
+  rmdir "$LOCK_HOST" 2>/dev/null || true
+  return "$rc"
+}
+
+stop_shared_dbus() {
+  if [ -r "$PID_HOST" ]; then
+    local pid
+    pid="$(cat "$PID_HOST" 2>/dev/null)"
+    case "$pid" in ''|*[!0-9]*) ;; *) kill "$pid" 2>/dev/null || true ;; esac
+  fi
+  # Give the session a moment to exit, then clean up whatever is left.
+  local i=0
+  while [ "$i" -lt 20 ] && [ -r "$PID_HOST" ] && dbus_alive; do sleep 0.05; i=$((i + 1)); done
+  dbus_clean_stale
+}
+
+case "$ACTION" in
+  dbus-status)
+    if dbus_alive; then
+      echo "prx-run: shared D-Bus running (pid $(cat "$PID_HOST"), socket $SOCK_HOST)"
+      exit 0
+    fi
+    echo "prx-run: shared D-Bus stopped"
+    exit 1
+    ;;
+  dbus-stop)
+    stop_shared_dbus
+    echo "prx-run: shared D-Bus stopped"
+    exit 0
+    ;;
+  dbus-ensure)
+    [ -n "$PRX_BIN" ] || die "prx not found (set PRX_BIN)"
+    ensure_shared_dbus || die "could not start the shared D-Bus in $DISTRO"
+    exit 0
+    ;;
+esac
+
+# ---- run a guest command ----------------------------------------------------
+[ "${#CMD[@]}" -gt 0 ] || { usage >&2; exit 2; }
+[ -n "$PRX_BIN" ] && [ -x "$PRX_BIN" ] || die "prx not found (set PRX_BIN or install prx)"
+
+# Best-effort helper daemons (silent; never fail the launch).
+[ -x "$HOME/.local/bin/prx-open-daemon" ] && "$HOME/.local/bin/prx-open-daemon" ensure >/dev/null 2>&1 || true
+[ -x "$HOME/.local/bin/prx-sudo-daemon" ] && "$HOME/.local/bin/prx-sudo-daemon" ensure >/dev/null 2>&1 || true
+
+binds=()
+[ -n "$X11_SOCK_DIR" ] && binds+=(-b "$X11_SOCK_DIR:/tmp/.X11-unix")
+[ -d "$PFX/tmp/nimf" ] && binds+=(-b "$PFX/tmp/nimf:/tmp/nimf" -b "$PFX/tmp/nimf:/tmp/xdg/nimf")
+[ -d "$PFX/tmp/prx-open" ] && binds+=(-b "$PFX/tmp/prx-open:/tmp/prx-open" -b "$PFX/tmp/prx-open:/tmp/xdg/prx-open")
+
+GPU=0
+if [ "$NOGPU" != 1 ] && [ -e /dev/kgsl-3d0 ]; then GPU=1; fi
+if [ "$GPU" = 1 ]; then
+  [ -e /dev/kgsl-3d0 ] && binds+=(-b /dev/kgsl-3d0)
+  [ -e /dev/dma_heap ] && binds+=(-b /dev/dma_heap)
+fi
+
+# Extra binds from config: entries are "HOST:GUEST"; skipped when the host path is missing.
+if [ "${PRX_APP_EXTRA_BINDS+set}" = set ]; then
+  for spec in "${PRX_APP_EXTRA_BINDS[@]}"; do
+    src="${spec%%:*}"
+    [ -n "$src" ] && [ -e "$src" ] && binds+=(-b "$spec")
+  done
+fi
+
+DBUS_OK=0
+if [ "$USE_DBUS" = 1 ]; then
+  if ensure_shared_dbus; then DBUS_OK=1; fi
+fi
+
+# Guest environment, matching xfce-session-start.
+envs=(
+  "DISPLAY=${DISPLAY:-:0}"
+  "HOME=/root"
+  "LANG=$APP_LANG"
+  "LC_ALL=$APP_LC_ALL"
+  "XDG_CURRENT_DESKTOP=XFCE"
+  "XDG_SESSION_TYPE=x11"
+  "XDG_RUNTIME_DIR=/tmp/xdg"
+  "XDG_CONFIG_HOME=/root/.config"
+  "XDG_DATA_DIRS=/usr/local/share:/usr/share"
+  "GTK_IM_MODULE=nimf"
+  "QT_IM_MODULE=nimf"
+  "XMODIFIERS=@im=nimf"
+  "NO_AT_BRIDGE=1"
+  "PULSE_SERVER=${PULSE_SERVER:-tcp:127.0.0.1}"
+  "ELECTRON_DISABLE_SANDBOX=1"
+  "QTWEBENGINE_DISABLE_SANDBOX=1"
+  "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1"
+)
+if [ "$GPU" = 1 ]; then
+  envs+=(
+    "GSK_RENDERER=vulkan"
+    "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+    "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+    "PRX_CHROMIUM_FLAGS=--test-type --disable-crash-reporter --ignore-gpu-blocklist --use-gl=angle --use-angle=vulkan --enable-features=Vulkan"
+  )
+else
+  envs+=(
+    "GSK_RENDERER=cairo"
+    "LIBGL_ALWAYS_SOFTWARE=1"
+    "GALLIUM_DRIVER=llvmpipe"
+    "MESA_LOADER_DRIVER_OVERRIDE=llvmpipe"
+    "PRX_CHROMIUM_FLAGS=--test-type --disable-crash-reporter"
+  )
+fi
+
+envargs=()
+for e in "${envs[@]}"; do envargs+=(-e "$e"); done
+
+if [ "$DBUS_OK" = 1 ]; then
+  envargs+=(-e "DBUS_SESSION_BUS_ADDRESS=unix:path=$DBUS_SOCK_GUEST")
+  # Unlock the default keyring over the shared bus before the app starts; failures are ignored.
+  GUEST_WRAP='mkdir -p /tmp/xdg && chmod 700 /tmp/xdg; timeout 2 dbus-send --session --dest=org.freedesktop.secrets --print-reply /org/freedesktop/secrets org.freedesktop.Secret.Service.Unlock array:objpath:/org/freedesktop/secrets/aliases/default >/dev/null 2>&1 || true; exec "$@"'
+  exec "$PRX_BIN" login "$DISTRO" --no-root-id -w /root ${binds[@]+"${binds[@]}"} ${envargs[@]+"${envargs[@]}"} -- \
+    sh -c "$GUEST_WRAP" prx-run "${CMD[@]}"
+fi
+
+exec "$PRX_BIN" login "$DISTRO" --no-root-id -w /root ${binds[@]+"${binds[@]}"} ${envargs[@]+"${envargs[@]}"} -- "${CMD[@]}"

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# prx-apps-launch: open the prx-apps TUI in a light-background xfce4-terminal window.
+# Used by the "PRX Apps" entry in the XFCE app drawer (installed by install.sh).
+set -u
+
+export COLORFGBG="0;15"
+export GTK_THEME="Adwaita:light"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -x "$SCRIPT_DIR/prx-apps" ]; then
+  PRX_APPS_BIN="$SCRIPT_DIR/prx-apps"
+else
+  PRX_APPS_BIN="$HOME/.local/bin/prx-apps"
+fi
+
+if [ ! -x "$PRX_APPS_BIN" ]; then
+  echo "prx-apps-launch: prx-apps not found (looked in $SCRIPT_DIR and $HOME/.local/bin)" >&2
+  exit 1
+fi
+
+if command -v xfce4-terminal >/dev/null 2>&1; then
+  exec xfce4-terminal \
+    --disable-server \
+    --hide-menubar \
+    --name=prx-apps \
+    --class=prx-apps \
+    --icon=prx-apps \
+    --color-bg="#ffffff" \
+    --color-text="#000000" \
+    --working-directory="$HOME" \
+    -T "PRX Apps" \
+    -e "$PRX_APPS_BIN"
+fi
+
+if command -v x-terminal-emulator >/dev/null 2>&1; then
+  exec x-terminal-emulator -e "$PRX_APPS_BIN"
+fi
+
+if [ -t 0 ] && [ -t 1 ]; then
+  exec "$PRX_APPS_BIN"
+fi
+
+echo "prx-apps-launch: no terminal emulator found; run $PRX_APPS_BIN from a terminal" >&2
+exit 1

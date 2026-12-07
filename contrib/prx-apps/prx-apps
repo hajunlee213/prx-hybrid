@@ -1,0 +1,1053 @@
+#!/usr/bin/env python3
+"""prx-apps: browse guest .desktop apps of a prx container, launch them, and pin them to XFCE.
+
+Standard library only. Without a subcommand it opens a curses TUI (needs a tty); the subcommands
+list / pin / unpin / run / sync are scriptable. Launches go through prx-run.
+
+Environment variables override ~/.config/prx-apps.conf (KEY=VALUE lines, never executed).
+"""
+from __future__ import annotations
+
+import argparse
+import curses
+import dataclasses
+import locale
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import unicodedata
+from pathlib import Path
+
+GEN_MARK = "# Generated-By: prx-apps"
+REGULAR_CATS = {"Development", "Network", "Graphics", "AudioVideo", "Office", "Game"}
+SETTINGS_CATS = {"Settings", "X-XFCE-SettingsDialog"}
+SETTINGS_HELPERS = {"XFCE", "GNOME"}
+SCAN_DIRS = (
+    "root/.local/share/applications",
+    "usr/local/share/applications",
+    "usr/share/applications",
+)
+ICON_DIRS = (
+    "usr/share/icons/hicolor/scalable/apps",
+    "usr/share/icons/hicolor/256x256/apps",
+    "usr/share/icons/hicolor/128x128/apps",
+    "usr/share/icons/hicolor/96x96/apps",
+    "usr/share/icons/hicolor/64x64/apps",
+    "usr/share/icons/hicolor/48x48/apps",
+    "usr/share/pixmaps",
+    "root/.local/share/icons",
+    "usr/share/icons/Adwaita/scalable/apps",
+)
+FIELD_RE = re.compile(r"%([fFuUdDnNickvm%])")
+CLI_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9_./:=@+,-]+$")
+DESKTOP_UNESCAPE = {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
+TERMUX_BASH = "/data/data/com.termux/files/usr/bin/bash"
+
+
+class PrxError(Exception):
+    """User-facing error; the message is printed as-is."""
+
+
+# ---------------------------------------------------------------- configuration
+
+def read_conf(path: Path) -> dict[str, str]:
+    """Parse plain KEY=VALUE lines. Shell arrays and other syntax are skipped, never executed."""
+    out: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+            value = value[1:-1]
+        if value.startswith("("):
+            continue
+        out[key] = value
+    return out
+
+
+@dataclasses.dataclass
+class Settings:
+    distro: str
+    prx_home: Path
+    xdg_data: Path
+    bindir: Path
+    prx_run: Path
+
+    @property
+    def rootfs(self) -> Path:
+        return self.prx_home / "rootfs" / self.distro
+
+    @property
+    def apps_dir(self) -> Path:
+        return self.xdg_data / "applications"
+
+    @property
+    def icons_dir(self) -> Path:
+        return self.xdg_data / "icons"
+
+
+def load_settings(distro: str | None = None) -> Settings:
+    home = Path(os.environ.get("HOME") or Path.home())
+    conf_path = Path(os.environ.get("PRX_APPS_CONF") or home / ".config" / "prx-apps.conf")
+    conf = read_conf(conf_path)
+
+    def pick(name: str, default: str) -> str:
+        return os.environ.get(name) or conf.get(name) or default
+
+    bindir = Path(pick("PRX_APPS_BINDIR", str(home / ".local" / "bin")))
+    return Settings(
+        distro=distro or pick("PRX_APP_DISTRO", "debian"),
+        prx_home=Path(pick("PRX_HOME", str(home / ".local" / "share" / "prx"))),
+        xdg_data=Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share"),
+        bindir=bindir,
+        prx_run=Path(pick("PRX_RUN_BIN", str(bindir / "prx-run"))),
+    )
+
+
+# ---------------------------------------------------------------- text width helpers
+
+def char_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def clean_text(s: str) -> str:
+    return "".join(" " if unicodedata.category(c) == "Cc" else c for c in s)
+
+
+def text_width(s: str) -> int:
+    return sum(char_width(c) for c in s)
+
+
+def truncate_width(s: str, maxw: int) -> str:
+    out, used = [], 0
+    for c in clean_text(s):
+        w = char_width(c)
+        if used + w > maxw:
+            break
+        out.append(c)
+        used += w
+    return "".join(out)
+
+
+def pad_width(s: str, width: int) -> str:
+    s = truncate_width(s, width)
+    return s + " " * (width - text_width(s))
+
+
+# ---------------------------------------------------------------- .desktop parsing
+
+def unescape_value(v: str) -> str:
+    return re.sub(r"\\(.)", lambda m: DESKTOP_UNESCAPE.get(m.group(1), m.group(1)), v)
+
+
+def parse_entry(path: Path) -> tuple[dict[str, str], dict[str, str]] | None:
+    """Return (plain keys, localized Name[xx] values) from the [Desktop Entry] section only."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    entry: dict[str, str] = {}
+    names: dict[str, str] = {}
+    in_entry = False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            if line == "[Desktop Entry]":
+                in_entry = True
+                continue
+            if in_entry:
+                break  # next section (e.g. [Desktop Action ...]) ends [Desktop Entry]
+            continue
+        if not in_entry or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), unescape_value(value.strip())
+        if key.endswith("]") and "[" in key:
+            base, loc = key[: key.index("[")], key[key.index("[") + 1 : -1]
+            if base == "Name":
+                names[loc] = value
+            continue
+        entry.setdefault(key, value)  # first occurrence wins
+    return entry, names
+
+
+def locale_candidates() -> list[str]:
+    raw = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or ""
+    raw = raw.split(".")[0].split("@")[0]
+    if not raw or raw in ("C", "POSIX"):
+        return []
+    out = [raw]
+    if "_" in raw:
+        out.append(raw.split("_")[0])
+    return out
+
+
+def parse_exec(exec_str: str) -> tuple[list[str], str | None]:
+    """Split Exec into guest tokens. Field codes are removed; the second value is 'U' or 'F' when a
+    multi-file/URL code was present, so the host entry can append %U or %F."""
+    try:
+        toks = shlex.split(exec_str)
+    except ValueError:
+        return [], None
+    found: list[str] = []
+
+    def _sub(m: re.Match[str]) -> str:
+        c = m.group(1)
+        if c == "%":
+            return "%"
+        if c in "uUfF":
+            found.append(c)
+        return ""
+
+    cmd: list[str] = []
+    for tok in toks:
+        new = FIELD_RE.sub(_sub, tok)
+        if new == "" and tok != "":
+            continue  # token was only a field code
+        cmd.append(new)
+    multi = None
+    if any(c in "uU" for c in found):
+        multi = "U"
+    elif any(c in "fF" for c in found):
+        multi = "F"
+    return cmd, multi
+
+
+def is_hidden_by_default(entry: dict[str, str], cats: list[str], only: list[str]) -> bool:
+    if entry.get("NoDisplay", "").lower() == "true":
+        return True
+    if entry.get("Terminal", "").lower() == "true":
+        return True
+    regular = any(c in REGULAR_CATS for c in cats)
+    settings = any(c in SETTINGS_CATS for c in cats)
+    if settings and not regular:
+        return True
+    if only and set(only) <= SETTINGS_HELPERS and settings:
+        return True
+    return False
+
+
+@dataclasses.dataclass
+class App:
+    desktop_id: str
+    path: Path
+    name: str  # display name (localized when a matching Name[xx] exists)
+    exec_str: str
+    cmd: list[str]
+    multi: str | None
+    icon: str
+    categories: list[str]
+    hidden: bool
+    startup_wm_class: str = ""
+    mime_type: str = ""
+    comment: str = ""
+    slug: str = ""
+
+
+def load_app(path: Path) -> App | None:
+    parsed = parse_entry(path)
+    if parsed is None:
+        return None
+    entry, names = parsed
+    if entry.get("Type") != "Application":
+        return None
+    if entry.get("Hidden", "").lower() == "true":
+        return None
+    base_name = entry.get("Name", "")
+    exec_str = entry.get("Exec", "")
+    if not base_name or not exec_str:
+        return None
+    cmd, multi = parse_exec(exec_str)
+    if not cmd:
+        return None
+    name = base_name
+    for loc in locale_candidates():
+        if names.get(loc):
+            name = names[loc]
+            break
+    cats = [c for c in entry.get("Categories", "").split(";") if c]
+    only = [x for x in entry.get("OnlyShowIn", "").split(";") if x]
+    return App(
+        desktop_id=path.stem,
+        path=path,
+        name=clean_text(name),
+        exec_str=exec_str,
+        cmd=cmd,
+        multi=multi,
+        icon=entry.get("Icon", ""),
+        categories=cats,
+        hidden=is_hidden_by_default(entry, cats, only),
+        startup_wm_class=clean_text(entry.get("StartupWMClass", "")),
+        mime_type=clean_text(entry.get("MimeType", "")),
+        comment=clean_text(entry.get("Comment", "")),
+    )
+
+
+def base_slug(desktop_id: str) -> str:
+    parts = desktop_id.split(".")
+    cand = parts[-1] if len(parts) >= 3 else desktop_id  # reverse-DNS: keep the last component
+    slug = re.sub(r"[^a-z0-9]+", "-", cand.lower()).strip("-")
+    return slug or "app"
+
+
+def assign_slugs(apps: list[App]) -> None:
+    used: set[str] = set()
+    for app in sorted(apps, key=lambda a: a.desktop_id):
+        base = base_slug(app.desktop_id)
+        slug, n = base, 2
+        while slug in used:
+            slug = f"{base}-{n}"
+            n += 1
+        used.add(slug)
+        app.slug = slug
+
+
+def scan_apps(s: Settings) -> list[App]:
+    if not s.rootfs.is_dir():
+        raise PrxError(f"no guest rootfs at {s.rootfs} (check PRX_HOME / PRX_APP_DISTRO)")
+    seen: set[str] = set()
+    apps: list[App] = []
+    for rel in SCAN_DIRS:
+        d = s.rootfs / rel
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.desktop")):
+            if p.name in seen:  # the first directory in precedence order wins
+                continue
+            seen.add(p.name)
+            if not p.is_file():
+                continue
+            app = load_app(p)
+            if app is not None:
+                apps.append(app)
+    assign_slugs(apps)
+    return sorted(apps, key=lambda a: a.desktop_id.lower())
+
+
+def find_app(apps: list[App], key: str, distro: str) -> App:
+    k = key.strip()
+    for a in apps:
+        if a.desktop_id == k:
+            return a
+    low = k.lower()
+    for a in apps:
+        if a.desktop_id.lower() == low or a.slug == low:
+            return a
+    raise PrxError(f"no app matching {key!r} in container {distro!r}")
+
+
+# ---------------------------------------------------------------- icons
+
+def resolve_icon(s: Settings, icon: str) -> Path | None:
+    if not icon:
+        return None
+    if icon.startswith("/"):
+        base = s.rootfs / icon.lstrip("/")
+        for cand in (base, base.with_name(base.name + ".svg"), base.with_name(base.name + ".png")):
+            if cand.is_file():
+                return cand
+        return None
+    for rel in ICON_DIRS:
+        for name in (icon + ".svg", icon + ".png", icon):
+            cand = s.rootfs / rel / name
+            if cand.is_file():
+                return cand
+    return None
+
+
+def remove_icon_files(s: Settings, slug: str) -> None:
+    if not s.icons_dir.is_dir():
+        return
+    prefix = f"prx-app-{slug}"
+    for p in s.icons_dir.iterdir():
+        if p.name == prefix or p.name.startswith(prefix + "."):
+            if p.is_file():
+                p.unlink()
+
+
+# ---------------------------------------------------------------- generated files
+
+def read_meta(path: Path) -> dict[str, str] | None:
+    """Return the PRX-* metadata of a prx-apps generated file, or None if it is not one."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    if GEN_MARK not in (ln.strip() for ln in lines[:20]):
+        return None
+    meta: dict[str, str] = {}
+    for ln in lines[:40]:
+        m = re.match(r"#\s*PRX-([A-Za-z-]+):\s?(.*)$", ln.strip())
+        if m:
+            meta[f"PRX-{m.group(1)}"] = m.group(2).strip()
+    return meta
+
+
+def owned_by(path: Path, desktop_id: str) -> bool:
+    meta = read_meta(path)
+    return meta is not None and meta.get("PRX-Source-Id") == desktop_id
+
+
+@dataclasses.dataclass
+class Pinned:
+    path: Path
+    slug: str
+    source_id: str
+    distro: str
+    cli_name: str
+    nogpu: bool
+
+
+def read_pinned(s: Settings) -> list[Pinned]:
+    out: list[Pinned] = []
+    if not s.apps_dir.is_dir():
+        return out
+    for p in sorted(s.apps_dir.glob("prx-app-*.desktop")):
+        meta = read_meta(p)
+        if meta is None:
+            continue
+        out.append(Pinned(
+            path=p,
+            slug=p.name[len("prx-app-"): -len(".desktop")],
+            source_id=meta.get("PRX-Source-Id", ""),
+            distro=meta.get("PRX-Distro", s.distro),
+            cli_name=meta.get("PRX-Cli-Name", ""),
+            nogpu=meta.get("PRX-NoGPU", "0") == "1",
+        ))
+    return out
+
+
+def pinned_map(s: Settings) -> dict[str, Pinned]:
+    return {r.source_id: r for r in read_pinned(s) if r.distro == s.distro}
+
+
+def shdq(text: str) -> str:
+    return '"' + re.sub(r'(["\\$`])', r"\\\1", text) + '"'
+
+
+def dexec_arg(tok: str) -> str:
+    """Quote one argument for a .desktop Exec= value (see the Desktop Entry spec)."""
+    if tok and SAFE_ARG_RE.match(tok):
+        return tok
+    esc = (tok.replace("\\", "\\\\\\\\").replace('"', '\\\\"').replace("`", "\\\\`")
+           .replace("$", "\\\\$").replace("%", "%%"))
+    return '"' + esc + '"'
+
+
+def default_cli(slug: str) -> str:
+    return slug if slug.endswith("-prx") else f"{slug}-prx"
+
+
+def choose_cli(s: Settings, app: App, requested: str, explicit: bool) -> str | None:
+    if explicit:
+        cands = [requested]
+    else:
+        cands = [c for c in (requested, default_cli(app.slug), f"{app.slug}-prx-app") if c]
+    for c in dict.fromkeys(cands):
+        p = s.bindir / c
+        if not (p.exists() or p.is_symlink()) or owned_by(p, app.desktop_id):
+            return c
+    if explicit:
+        raise PrxError(f"{s.bindir / requested} exists and was not created by prx-apps; pick another --cli-name")
+    return None
+
+
+def cli_text(s: Settings, app: App, nogpu: bool) -> str:
+    shebang = "#!/usr/bin/env bash"
+    if not os.path.exists("/usr/bin/env"):
+        shebang = "#!" + (shutil.which("bash") or TERMUX_BASH)
+    head = f"exec {shdq(str(s.prx_run))} --distro {shdq(s.distro)}"
+    if nogpu:
+        head += " --nogpu"
+    head += " --"
+    tokens = " ".join(shlex.quote(t) for t in app.cmd)
+    return "\n".join([
+        shebang,
+        GEN_MARK,
+        f"# PRX-Source-Id: {app.desktop_id}",
+        f'{head} {tokens} "$@"',
+        "",
+    ])
+
+
+def desktop_text(s: Settings, app: App, nogpu: bool, cli: str, icon_dst: Path | None) -> str:
+    argv = [str(s.prx_run), "--distro", s.distro] + (["--nogpu"] if nogpu else []) + ["--"] + app.cmd
+    exec_line = " ".join(dexec_arg(t) for t in argv)
+    if app.multi:
+        exec_line += f" %{app.multi}"
+    cats = [c for c in app.categories if c in REGULAR_CATS] or ["Utility"]
+    disp_name = app.name if app.name.lower().endswith("(prx)") else f"{app.name} (prx)"
+    comment = app.comment or f"prx app {app.desktop_id} ({s.distro})"
+    lines = [
+        GEN_MARK,
+        f"# PRX-Source-Id: {app.desktop_id}",
+        f"# PRX-Distro: {s.distro}",
+        f"# PRX-Cli-Name: {cli}",
+        f"# PRX-NoGPU: {1 if nogpu else 0}",
+        "[Desktop Entry]",
+        "Type=Application",
+        "Version=1.0",
+        f"Name={disp_name}",
+        f"Comment={comment}",
+        f"Exec={exec_line}",
+        f"Icon={icon_dst if icon_dst else 'application-x-executable'}",
+        "Terminal=false",
+        "StartupNotify=true",
+    ]
+    if app.startup_wm_class:
+        lines.append(f"StartupWMClass={app.startup_wm_class}")
+    lines.append(f"Categories={';'.join(cats)};")
+    if app.mime_type:
+        lines.append(f"MimeType={app.mime_type}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def update_db(s: Settings) -> None:
+    exe = shutil.which("update-desktop-database")
+    if exe and s.apps_dir.is_dir():
+        subprocess.run([exe, str(s.apps_dir)], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=False)
+
+
+def pin_app(s: Settings, app: App, nogpu: bool = False, cli_name: str | None = None,
+            explicit: bool = False) -> list[str]:
+    notices: list[str] = []
+    desk = s.apps_dir / f"prx-app-{app.slug}.desktop"
+    old = read_meta(desk) if desk.exists() or desk.is_symlink() else None
+    if (desk.exists() or desk.is_symlink()) and (old is None or old.get("PRX-Source-Id") != app.desktop_id):
+        raise PrxError(f"{desk} exists and is not a prx-apps entry for {app.desktop_id}; not overwriting")
+    old_cli = (old or {}).get("PRX-Cli-Name", "")
+
+    cli = choose_cli(s, app, cli_name or old_cli, explicit)
+    if cli is None:
+        notices.append(f"CLI shortcut skipped: {default_cli(app.slug)} and {app.slug}-prx-app "
+                       f"exist in {s.bindir} and were not created by prx-apps")
+
+    icon_src = resolve_icon(s, app.icon)
+    remove_icon_files(s, app.slug)
+    icon_dst = None
+    if icon_src is not None:
+        s.icons_dir.mkdir(parents=True, exist_ok=True)
+        icon_dst = s.icons_dir / f"prx-app-{app.slug}{icon_src.suffix}"
+        shutil.copyfile(icon_src, icon_dst)
+    else:
+        notices.append(f"icon not found for {app.desktop_id}; using a generic icon")
+
+    s.apps_dir.mkdir(parents=True, exist_ok=True)
+    desk.write_text(desktop_text(s, app, nogpu, cli or "", icon_dst), encoding="utf-8")
+    os.chmod(desk, 0o644)
+
+    if cli:
+        s.bindir.mkdir(parents=True, exist_ok=True)
+        cli_path = s.bindir / cli
+        cli_path.write_text(cli_text(s, app, nogpu), encoding="utf-8")
+        os.chmod(cli_path, 0o755)
+        notices.append(f"CLI shortcut: {cli_path}")
+    if old_cli and old_cli != (cli or ""):
+        stale = s.bindir / old_cli
+        if stale.is_file() and owned_by(stale, app.desktop_id):
+            stale.unlink()
+    update_db(s)
+    notices.insert(0, f"pinned {app.desktop_id} -> {desk.name}" + (" (no-GPU)" if nogpu else ""))
+    return notices
+
+
+def find_pinned(s: Settings, key: str) -> Pinned:
+    k = key.strip()
+    for r in read_pinned(s):
+        if k in (r.source_id, r.slug, r.cli_name) or r.source_id.lower() == k.lower():
+            return r
+    raise PrxError(f"not pinned: {key!r}")
+
+
+def unpin(s: Settings, key: str) -> list[str]:
+    rec = find_pinned(s, key)
+    notices = [f"unpinned {rec.source_id}"]
+    rec.path.unlink()
+    if rec.cli_name:
+        cli_path = s.bindir / rec.cli_name
+        if cli_path.is_file() and owned_by(cli_path, rec.source_id):
+            cli_path.unlink()
+        elif cli_path.exists() or cli_path.is_symlink():
+            notices.append(f"kept {cli_path} (not created by prx-apps)")
+    remove_icon_files(s, rec.slug)
+    update_db(s)
+    return notices
+
+
+def sync(s: Settings) -> list[str]:
+    notices: list[str] = []
+    apps = {a.desktop_id: a for a in scan_apps(s)}
+    for rec in read_pinned(s):
+        if rec.distro != s.distro:
+            continue
+        app = apps.get(rec.source_id)
+        if app is None:
+            notices.append(f"{rec.source_id}: not found in {s.distro}; left as is")
+            continue
+        new_desk = s.apps_dir / f"prx-app-{app.slug}.desktop"
+        notices += pin_app(s, app, nogpu=rec.nogpu, cli_name=rec.cli_name or None)
+        if rec.path != new_desk and rec.path.exists():
+            rec.path.unlink()  # slug changed; drop the old generated entry
+    if not notices:
+        notices.append("nothing pinned")
+    return notices
+
+
+def launch(s: Settings, app: App, nogpu: bool, extra: list[str] | None = None) -> subprocess.Popen:
+    if not (s.prx_run.is_file() and os.access(s.prx_run, os.X_OK)):
+        raise PrxError(f"prx-run not found or not executable: {s.prx_run}")
+    argv = [str(s.prx_run), "--distro", s.distro] + (["--nogpu"] if nogpu else [])
+    argv += ["--"] + app.cmd + list(extra or [])
+    return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+
+
+# ---------------------------------------------------------------- CLI
+
+def cmd_list(s: Settings, args: argparse.Namespace) -> int:
+    pinned = pinned_map(s)
+    print(f"{'PIN':<4} {pad_width('ID', 34)} {pad_width('NAME', 24)} {'CLI':<18} MODE")
+    for a in scan_apps(s):
+        rec = pinned.get(a.desktop_id)
+        if args.pinned and rec is None:
+            continue
+        if not args.all and a.hidden and rec is None:
+            continue
+        mode = "NoGPU" if (rec and rec.nogpu) else "GPU"
+        tags = "[hidden]" if a.hidden else ""
+        print(f"{'[*]' if rec else '[ ]':<4} {pad_width(a.desktop_id, 34)} {pad_width(a.name, 24)} "
+              f"{(rec.cli_name if rec else '-'):<18} {mode} {tags}".rstrip())
+    return 0
+
+
+def cmd_pin(s: Settings, args: argparse.Namespace) -> int:
+    if args.cli_name and not CLI_RE.match(args.cli_name):
+        raise PrxError(f"invalid --cli-name {args.cli_name!r}")
+    app = find_app(scan_apps(s), args.target, s.distro)
+    for line in pin_app(s, app, nogpu=args.nogpu, cli_name=args.cli_name, explicit=bool(args.cli_name)):
+        print(line)
+    return 0
+
+
+def cmd_unpin(s: Settings, args: argparse.Namespace) -> int:
+    for line in unpin(s, args.target):
+        print(line)
+    return 0
+
+
+def cmd_run(s: Settings, args: argparse.Namespace, extra: list[str]) -> int:
+    app = find_app(scan_apps(s), args.target, s.distro)
+    launch(s, app, args.nogpu, extra)
+    print(f"started {app.desktop_id} in {s.distro}")
+    return 0
+
+
+def cmd_sync(s: Settings, args: argparse.Namespace) -> int:
+    for line in sync(s):
+        print(line)
+    return 0
+
+
+# ---------------------------------------------------------------- TUI
+
+HELP_FOOTER = "Enter/o/r:Open  Space/p:Pin/Unpin  g:GPU  /:Search  a:All  f:Pinned  R:Reload  q:Quit"
+
+
+class Tui:
+    def __init__(self, s: Settings) -> None:
+        self.s = s
+        self.apps: list[App] = []
+        self.pinned: dict[str, Pinned] = {}
+        self.overrides: dict[str, bool] = {}
+        self.query = ""
+        self.search: str | None = None
+        self.show_all = False
+        self.pinned_only = False
+        self.sel = 0
+        self.offset = 0
+        self.list_h = 1
+        self.msg = ""
+        self.children: list[subprocess.Popen] = []
+        self.reload()
+
+    # data
+    def reload(self) -> None:
+        try:
+            self.apps = scan_apps(self.s)
+            self.msg = f"loaded {len(self.apps)} apps"
+        except PrxError as e:
+            self.apps = []
+            self.msg = str(e)
+        self.refresh_pinned()
+
+    def refresh_pinned(self) -> None:
+        self.pinned = pinned_map(self.s)
+
+    def visible(self) -> list[App]:
+        q = self.query.lower()
+        out = []
+        for a in self.apps:
+            pinned = a.desktop_id in self.pinned
+            if self.pinned_only and not pinned:
+                continue
+            if a.hidden and not self.show_all and not pinned:
+                continue
+            if q and q not in a.desktop_id.lower() and q not in a.name.lower() and q not in a.slug:
+                continue
+            out.append(a)
+        return out
+
+    def current(self) -> App | None:
+        rows = self.visible()
+        if not rows:
+            return None
+        self.sel = max(0, min(self.sel, len(rows) - 1))
+        return rows[self.sel]
+
+    def nogpu(self, app: App) -> bool:
+        if app.desktop_id in self.overrides:
+            return self.overrides[app.desktop_id]
+        rec = self.pinned.get(app.desktop_id)
+        return bool(rec and rec.nogpu)
+
+    def cli_of(self, app: App) -> str:
+        rec = self.pinned.get(app.desktop_id)
+        return rec.cli_name if rec else ""
+
+    # actions
+    def do_run(self) -> None:
+        app = self.current()
+        if app is None:
+            return
+        try:
+            self.children.append(launch(self.s, app, self.nogpu(app)))
+            self.msg = f"started {app.desktop_id}"
+        except (PrxError, OSError) as e:
+            self.msg = str(e)
+
+    def do_pin(self) -> None:
+        app = self.current()
+        if app is None:
+            return
+        try:
+            if app.desktop_id in self.pinned:
+                self.msg = "; ".join(unpin(self.s, app.desktop_id))
+            else:
+                self.msg = "; ".join(pin_app(self.s, app, nogpu=self.nogpu(app)))
+                self.overrides.pop(app.desktop_id, None)
+        except (PrxError, OSError) as e:
+            self.msg = str(e)
+        self.refresh_pinned()
+
+    def do_gpu(self) -> None:
+        app = self.current()
+        if app is None:
+            return
+        new = not self.nogpu(app)
+        try:
+            if app.desktop_id in self.pinned:
+                self.msg = "; ".join(pin_app(self.s, app, nogpu=new))
+                self.overrides.pop(app.desktop_id, None)
+            else:
+                self.overrides[app.desktop_id] = new
+                self.msg = f"{app.desktop_id}: {'NoGPU' if new else 'GPU'} for next open"
+        except (PrxError, OSError) as e:
+            self.msg = str(e)
+        self.refresh_pinned()
+
+    def move(self, delta: int) -> None:
+        n = len(self.visible())
+        if n:
+            self.sel = max(0, min(self.sel + delta, n - 1))
+
+    # input
+    def on_search_key(self, key) -> None:
+        if isinstance(key, str):
+            if key in ("\n", "\r"):
+                self.query = self.search or ""
+                self.search = None
+                self.sel = 0
+            elif key == "\x1b":
+                self.search = None
+            elif key in ("\x7f", "\b"):
+                self.search = (self.search or "")[:-1]
+            elif key.isprintable():
+                self.search = (self.search or "") + key
+        elif key in (curses.KEY_ENTER, curses.KEY_BACKSPACE):
+            if key == curses.KEY_ENTER:
+                self.query = self.search or ""
+                self.search = None
+                self.sel = 0
+            else:
+                self.search = (self.search or "")[:-1]
+
+    def on_key(self, key) -> bool:
+        if isinstance(key, str):
+            if key in ("q", "Q"):
+                return False
+            if key == "\x1b":
+                if self.query:
+                    self.query = ""
+                    self.sel = 0
+                    self.msg = "search cleared"
+                    return True
+                return False
+            if key in ("\n", "\r", "o", "r"):
+                self.do_run()
+            elif key in (" ", "p"):
+                self.do_pin()
+            elif key == "g":
+                self.do_gpu()
+            elif key == "/":
+                self.search = self.query
+            elif key == "a":
+                self.show_all = not self.show_all
+                self.sel = 0
+            elif key == "f":
+                self.pinned_only = not self.pinned_only
+                self.sel = 0
+            elif key == "R":
+                self.reload()
+            elif key == "j":
+                self.move(1)
+            elif key == "k":
+                self.move(-1)
+            return True
+        if key == curses.KEY_ENTER:
+            self.do_run()
+        elif key == curses.KEY_UP:
+            self.move(-1)
+        elif key == curses.KEY_DOWN:
+            self.move(1)
+        elif key == curses.KEY_PPAGE:
+            self.move(-max(1, self.list_h - 1))
+        elif key == curses.KEY_NPAGE:
+            self.move(max(1, self.list_h - 1))
+        elif key == curses.KEY_HOME:
+            self.sel = 0
+        elif key == curses.KEY_END:
+            self.sel = max(0, len(self.visible()) - 1)
+        return True
+
+    # drawing
+    def safe_add(self, scr, y: int, x: int, text: str, attr: int = 0) -> None:
+        h, w = scr.getmaxyx()
+        if y < 0 or y >= h or x >= w - 1:
+            return
+        text = truncate_width(text, w - x - 1)  # keep the last column free
+        try:
+            scr.addstr(y, x, text, attr)
+        except curses.error:
+            pass
+
+    def row_text(self, app: App, width: int) -> str:
+        rec = self.pinned.get(app.desktop_id)
+        name_w = max(10, min(36, (width - 6) // 2))
+        parts = ["[PIN]" if rec else "[   ]", pad_width(app.name, name_w)]
+        if app.hidden:
+            parts.append("[hidden]")
+        cli = self.cli_of(app)
+        if cli:
+            parts.append(f"(cli: {cli})")
+        if self.nogpu(app):
+            parts.append("[NoGPU]")
+        return " ".join(parts)
+
+    def draw(self, scr) -> None:
+        scr.erase()
+        h, w = scr.getmaxyx()
+        if h < 10 or w < 40:
+            self.safe_add(scr, 0, 0, "Terminal too small: enlarge to 40x10 (q quits)", curses.A_BOLD)
+            scr.refresh()
+            return
+        rows = self.visible()
+        n_pinned = len(self.pinned)
+        flags = []
+        if self.show_all:
+            flags.append("all")
+        if self.pinned_only:
+            flags.append("pinned only")
+        if self.query:
+            flags.append(f"search: {self.query}")
+        header = (f"PRX Apps [{self.s.distro}]  |  pinned: {n_pinned} / total: {len(self.apps)}"
+                  f"  |  {', '.join(flags) if flags else 'apps'} ({len(rows)} shown)")
+        self.safe_add(scr, 0, 0, pad_width(header, w - 1), curses.A_REVERSE)
+
+        list_h = max(1, h - 7)
+        self.list_h = list_h
+        self.sel = max(0, min(self.sel, max(0, len(rows) - 1)))
+        if self.sel < self.offset:
+            self.offset = self.sel
+        if self.sel >= self.offset + list_h:
+            self.offset = self.sel - list_h + 1
+        if not rows:
+            self.safe_add(scr, 1, 2, "No apps. Press a for hidden apps, R to reload, / to search.")
+        for i in range(list_h):
+            idx = self.offset + i
+            if idx >= len(rows):
+                break
+            attr = curses.A_REVERSE if idx == self.sel else curses.A_NORMAL
+            self.safe_add(scr, 1 + i, 0, pad_width(self.row_text(rows[idx], w - 1), w - 1), attr)
+
+        self.safe_add(scr, h - 6, 0, "-" * (w - 1))
+        app = self.current()
+        if app is None:
+            detail = ["", "", ""]
+        else:
+            rec = self.pinned.get(app.desktop_id)
+            status = f"Pinned ({'NoGPU' if self.nogpu(app) else 'GPU'})" if rec else "Unpinned"
+            detail = [
+                f"ID: {app.desktop_id}    Status: {status}",
+                f"Exec: {app.exec_str}",
+                f"CLI shortcut: {rec.cli_name if rec and rec.cli_name else '-'}",
+            ]
+        for i, line in enumerate(detail):
+            self.safe_add(scr, h - 5 + i, 0, line)
+        if self.search is not None:
+            self.safe_add(scr, h - 2, 0, f"Search: {self.search}_   (Enter: apply  Esc: cancel)",
+                          curses.A_BOLD)
+        else:
+            self.safe_add(scr, h - 2, 0, self.msg)
+        self.safe_add(scr, h - 1, 0, HELP_FOOTER if self.search is None
+                      else "Type to filter. Enter applies, Esc cancels.", curses.A_REVERSE)
+        scr.refresh()
+
+    def loop(self, scr) -> None:
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        try:
+            curses.use_default_colors()
+        except curses.error:
+            pass
+        scr.keypad(True)
+        while True:
+            self.children = [p for p in self.children if p.poll() is None]
+            self.draw(scr)
+            try:
+                key = scr.get_wch()
+            except curses.error:
+                continue
+            except KeyboardInterrupt:
+                break
+            if self.search is not None:
+                self.on_search_key(key)
+                continue
+            if self.on_key(key) is False:
+                break
+
+
+def run_tui(s: Settings) -> int:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("prx-apps: the TUI needs a terminal; use 'prx-apps list' or see --help.", file=sys.stderr)
+        return 2
+    os.environ.setdefault("ESCDELAY", "25")
+    tui = Tui(s)
+    curses.wrapper(tui.loop)
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="prx-apps",
+        description="Browse, run and pin the .desktop apps of a prx container. "
+                    "Without a subcommand, opens the TUI.",
+        epilog="Run 'run' with extra guest arguments after '--'.",
+    )
+    p.add_argument("--distro", dest="distro_top", help="container name (default: $PRX_APP_DISTRO or debian)")
+    sub = p.add_subparsers(dest="cmd")
+
+    lp = sub.add_parser("list", help="list guest apps")
+    lp.add_argument("--all", action="store_true", help="include hidden/system entries")
+    lp.add_argument("--pinned", action="store_true", help="only pinned apps")
+    lp.add_argument("--distro", default=None)
+
+    pp = sub.add_parser("pin", help="pin an app to the XFCE app drawer")
+    pp.add_argument("target", help="desktop id or slug")
+    pp.add_argument("--nogpu", action="store_true")
+    pp.add_argument("--cli-name", default=None, help="CLI shortcut name (default: <slug>-prx)")
+    pp.add_argument("--distro", default=None)
+
+    up = sub.add_parser("unpin", help="remove a pinned app's generated files")
+    up.add_argument("target", help="desktop id, slug or CLI name")
+    up.add_argument("--distro", default=None)
+
+    rp = sub.add_parser("run", help="launch an app through prx-run (detached)")
+    rp.add_argument("target", help="desktop id or slug")
+    rp.add_argument("--nogpu", action="store_true")
+    rp.add_argument("--distro", default=None)
+
+    sp = sub.add_parser("sync", help="regenerate pinned entries from the guest")
+    sp.add_argument("--distro", default=None)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    extra: list[str] = []
+    if "--" in argv:
+        i = argv.index("--")
+        extra = argv[i + 1:]
+        argv = argv[:i]
+    args = build_parser().parse_args(argv)
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
+    distro = getattr(args, "distro", None) or args.distro_top
+    if args.cmd is not None and args.cmd != "run" and extra:
+        print("prx-apps: '--' extra arguments are only valid for 'run'", file=sys.stderr)
+        return 2
+    try:
+        s = load_settings(distro)
+        if args.cmd is None:
+            return run_tui(s)
+        if args.cmd == "list":
+            return cmd_list(s, args)
+        if args.cmd == "pin":
+            return cmd_pin(s, args)
+        if args.cmd == "unpin":
+            return cmd_unpin(s, args)
+        if args.cmd == "run":
+            return cmd_run(s, args, extra)
+        if args.cmd == "sync":
+            return cmd_sync(s, args)
+    except PrxError as e:
+        print(f"prx-apps: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"prx-apps: {e}", file=sys.stderr)
+        return 1
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
