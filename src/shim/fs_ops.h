@@ -117,6 +117,11 @@ static char*do_realpath(const char*p, char*out) {
         fail(EINVAL);
         return NULL;
     }
+    if (g_virt_drm) {
+        int vh = 0;
+        char*vr = vdrm_realpath(p, out, &vh);
+        if (vh) return vr;
+    }
     char g[PM], res[PM], hb[PM];
     if (g_rl && g_self_exe[0] && is_proc_exe(p)) p = g_self_exe;
     int m = g_rl ? mkabs(AT_FDCWD, p, g) : 1;

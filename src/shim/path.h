@@ -237,6 +237,12 @@ static int tr_canon(int dfd, const char*in, char*buf, int follow, const char**ou
         if (gout && in) copyval(gout, PM, in);
         return 0;
     }
+    /* PRX_VIRT_DRM: the virtual render node and sysfs live in the fake tree (drm_virt.h), not the rootfs */
+    if (g_virt_drm && in[0] == '/' && vdrm_map(in, buf)) {
+        if (gout) copyval(gout, PM, in);
+        *out = buf;
+        return 0;
+    }
     if (g_self_exe[0] && follow && is_proc_exe(in)) in = g_self_exe;
     char g[PM], res[PM];
     int bind;

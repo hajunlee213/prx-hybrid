@@ -21,7 +21,7 @@ unset PRX_HOME XDG_DATA_HOME
 export XDG_CONFIG_HOME="$T/xdg"
 unset PRX_KEEP PRX_QEMU PRX_PROOT PRX_PROOT_FORCE PRX_PROOT_SKIP PROOT_TMP_DIR PRX_PROOT_ESCAPE
 unset PRX_RAWSYS PRX_RAWSYS_PRESET PRX_SVCPATCH PRX_SVCPATCH_DEBUG
-unset PRX_CHROMIUM_COMPAT PRX_CHROMIUM_FLAGS
+unset PRX_CHROMIUM_COMPAT PRX_CHROMIUM_FLAGS PRX_VIRT_DRM PRX_VIRT_DRM_DRIVER
 pass=0
 ok()   { pass=$((pass+1)); echo "ok   - $1"; }
 fail() { echo "FAIL - $1" >&2; exit 1; }
@@ -30,11 +30,11 @@ bash -n "$PRX" && ok "bash -n prx"
 [ "$("$PRX" --version)" = "prx $(sed -n 's/^PRX_VERSION=//p' "$PRX")" ] && ok "--version"
 "$PRX" help | grep -q 'prx install NAME' && ok "help"
 [ "$("$PRX" -V)" = "$("$PRX" --version)" ] && [ "$("$PRX" version)" = "$("$PRX" --version)" ] && ok "-V and version match --version"
-for w in PRX_KEEP PRX_QEMU=pemu PEMU_JIT PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR '\-\-sha256' '\-\-no-root-id' '\-\-no-seccomp' PRX_SECCOMP PRX_SHIM_CFLAGS '\-\-trace' '\-V' PRX_PROOT_ESCAPE proot-prx PRX_SVCPATCH PRX_RAWSYS PRX_RAWSYS_PRESET PRX_PROOT_FORCE PRX_CHROMIUM_COMPAT PRX_CHROMIUM_FLAGS; do
+for w in PRX_KEEP PRX_QEMU=pemu PEMU_JIT PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR '\-\-sha256' '\-\-no-root-id' '\-\-no-seccomp' PRX_SECCOMP PRX_SHIM_CFLAGS '\-\-trace' '\-V' PRX_PROOT_ESCAPE proot-prx PRX_SVCPATCH PRX_RAWSYS PRX_RAWSYS_PRESET PRX_PROOT_FORCE PRX_CHROMIUM_COMPAT PRX_CHROMIUM_FLAGS PRX_VIRT_DRM; do
   "$PRX" help | grep -q -e "$w" || fail "help does not mention $w"
 done
 ok "help documents every option and environment variable"
-for w in PRX_KEEP PEMU_JIT PRX_QEMU QEMU_CPU PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR PRX_HOME PRX_PROOT_FORCE PRX_PROOT_NODEREF PRX_PROOT_TMP PRX_PROOT_ESCAPE PRX_SVCPATCH; do
+for w in PRX_KEEP PEMU_JIT PRX_QEMU QEMU_CPU PRX_NO_ARGV0 PRX_DNS PRX_SRCDIR PRX_HOME PRX_PROOT_FORCE PRX_PROOT_NODEREF PRX_PROOT_TMP PRX_PROOT_ESCAPE PRX_SVCPATCH PRX_VIRT_DRM; do
   grep -q -e "$w" "$HERE/man/prx.1" || fail "man page does not mention $w"
 done
 ok "man page documents the environment variables"
@@ -1062,6 +1062,48 @@ ov_out="$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/b
 if [ "$ov_out" = "uid=65534 gid=65534" ]; then ok "shim: guest reads overflowuid and overflowgid as 65534"; else echo "$ov_out" >&2; fail "shim: guest reads overflowuid and overflowgid as 65534"; fi
 else
 ok "overflowuid/overflowgid guest check: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
+fi
+
+# ---- issue #5 part 1: virtual DRM render node (PRX_VIRT_DRM, src/shim/drm_virt.h) ---------------------------------
+# the shim exports ioctl, mmap and mmap64 on aarch64 only (no-op stubs elsewhere, so no exports there)
+if [ -f "$SHIMSO" ] && command -v nm >/dev/null 2>&1; then
+  vd_syms="$(nm -D --defined-only "$SHIMSO" | awk '$2=="T"{print $3}')"
+  vd_ok=1
+  for s in ioctl mmap mmap64; do
+    if [ "$(uname -m)" = aarch64 ]; then
+      echo "$vd_syms" | grep -qx "$s" || vd_ok=0
+    elif echo "$vd_syms" | grep -qx "$s"; then
+      vd_ok=0
+    fi
+  done
+  if [ "$vd_ok" = 1 ] && grep -qa PRX_VIRT_DRM_DRIVER "$SHIMSO"; then ok "PRX_VIRT_DRM: ioctl, mmap, mmap64 exported on aarch64 only"; else fail "PRX_VIRT_DRM: ioctl, mmap, mmap64 exported on aarch64 only"; fi
+else
+  ok "PRX_VIRT_DRM symbol check: skipped (no shim or no nm)"
+fi
+# the launch passes PRX_VIRT_DRM and PRX_VIRT_DRM_DRIVER from the caller, and nothing when they are unset
+w="$(PRX_VIRT_DRM=1 PRX_VIRT_DRM_DRIVER=kgsl nlaunch pn "$T/mock/proot-plain")"
+if echo "$w" | grep -qxF 'PRX_VIRT_DRM=1' && echo "$w" | grep -qxF 'PRX_VIRT_DRM_DRIVER=kgsl'; then ok "PRX_VIRT_DRM and PRX_VIRT_DRM_DRIVER reach the guest launch"; else fail "PRX_VIRT_DRM and PRX_VIRT_DRM_DRIVER reach the guest launch ($w)"; fi
+w="$(nlaunch pn "$T/mock/proot-plain")"
+if echo "$w" | grep -q '^PRX_VIRT_DRM'; then fail "PRX_VIRT_DRM unset: not passed to the guest"; else ok "PRX_VIRT_DRM unset: not passed to the guest"; fi
+# guest (aarch64, needs a glibc rootfs, only read): the fake tree is written to a scratch root under $T, never into
+# PRX_TEST_GLIBC_ROOTFS. The checks are bash builtins: -c stats the render node as a character device, and -ef
+# compares the sysfs bus link with /sys/bus/platform.
+VD_GR="${PRX_TEST_GLIBC_ROOTFS:-}"; VD_ARCH="$(uname -m)"
+if [ "$VD_ARCH" = aarch64 ] && [ -n "$VD_GR" ] && [ -d "$VD_GR" ] && [ -x "$VD_GR/usr/bin/bash" ] && [ -f "$SHIMSO" ] && [ -x "$HOME/.local/share/prx/lib/ldpatch" ]; then
+VD_GR="$(readlink -f "$VD_GR")"
+VD_LP="$VD_GR/usr/lib/aarch64-linux-gnu:$VD_GR/lib/aarch64-linux-gnu"
+VD_LD="$VD_GR/lib/ld-linux-aarch64.so.1"; [ -e "$VD_LD" ] || VD_LD="$VD_GR/lib64/ld-linux-aarch64.so.1"
+VD_PL="$T/vd-ld.so"
+"$HOME/.local/share/prx/lib/ldpatch" "$(readlink -f "$VD_LD")" "$VD_PL" >/dev/null || fail "PRX_VIRT_DRM: patch the loader"
+mkdir -p "$T/vdrm-root/dev/shm"
+vd_out="$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  "PRX_ROOTFS=$T/vdrm-root" "PRX_SHIM=$SHIMSO" "LD_PRELOAD=$SHIMSO" "PRX_LIBPATH=$VD_LP" \
+  "PRX_LOADER=$VD_PL" PRX_SECCOMP=1 GLIBC_TUNABLES=glibc.pthread.rseq=0 PRX_VIRT_DRM=1 PRX_VIRT_DRM_DRIVER=kgsl \
+  "$VD_PL" --library-path "$VD_LP" "$VD_GR/usr/bin/bash" -c \
+  'c=n; [ -c /dev/dri/renderD128 ] && c=y; s=n; [ /sys/dev/char/226:128/subsystem -ef /sys/bus/platform ] && s=y; echo "chr=$c subsystem=$s"' 2>&1 || true)"
+if [ "$vd_out" = "chr=y subsystem=y" ]; then ok "PRX_VIRT_DRM: guest sees /dev/dri/renderD128 as a character device and its sysfs bus link"; else echo "$vd_out" >&2; fail "PRX_VIRT_DRM: guest sees /dev/dri/renderD128 as a character device and its sysfs bus link"; fi
+else
+ok "PRX_VIRT_DRM guest check: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
 fi
 
 "$PRX" remove pn >/dev/null 2>&1 || true

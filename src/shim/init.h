@@ -41,6 +41,16 @@ static void copyval(char*dst, size_t cap, const char*src) {
 static int g_svc_dbg;
 static void svc_setup(void);
 static void prx_early(void);
+/* PRX_VIRT_DRM_DRIVER: the driver name the guest's DRM_IOCTL_VERSION reports, [a-z0-9_] and 1 to 31 bytes */
+static int vdrm_name_ok(const char*s) {
+    size_t n = strlen(s);
+    if (!n || n > 31) return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return 0;
+    }
+    return 1;
+}
 static int g_inited;
 static void prx_do_init(char**envp) {
     if (g_inited) return;
@@ -59,6 +69,8 @@ static void prx_do_init(char**envp) {
     g_svc_auto = 1;
     g_svc_dbg = 0;
     g_kill_all = 0;
+    g_virt_drm = 0;
+    g_virt_drm_drv[0] = 0;
     for (char**e = envp; e && *e; e++) {
         const char*s = *e;
         if (envmatch(s, "PRX_ROOTFS")) copyval(g_root, PM, s+11);
@@ -73,6 +85,8 @@ static void prx_do_init(char**envp) {
         else if (envmatch(s, "PRX_CHROMIUM_FLAGS")) copyval(g_chromium_flags, sizeof g_chromium_flags, s+19);
         else if (envmatch(s, "PRX_SESSION")) copyval(g_sess, sizeof g_sess, s+12);
         else if (envmatch(s, "PRX_ALLOW_KILL_ALL")) g_kill_all = (s[19] == '1');
+        else if (envmatch(s, "PRX_VIRT_DRM")) g_virt_drm = (s[13] == '1');
+        else if (envmatch(s, "PRX_VIRT_DRM_DRIVER")) copyval(g_virt_drm_drv, sizeof g_virt_drm_drv, s+20);
         else if (envmatch(s, "PRX_NO_ARGV0")) g_noargv0 = (s[13] == '1');
         else if (envmatch(s, "PRX_SECCOMP")) g_seccomp = (s[12] != '0');
         else if (envmatch(s, "PRX_TRACE")) g_trace = (s[10] == '1');
@@ -102,6 +116,10 @@ static void prx_do_init(char**envp) {
     g_rl = strlen(g_root);
     while (g_rl>1 && g_root[g_rl-1] == '/') g_root[--g_rl] = 0;
     if (g_rl == 1) g_rl = 0;
+    /* the fake tree lives in the rootfs, so PRX_VIRT_DRM needs one; the name defaults to kgsl (the Mesa kgsl backend
+       is the one that brings up the Adreno pipe here; msm and freedreno's msm path fail MSM_GET_PARAM) */
+    if (!g_rl || !VDRM_OK) g_virt_drm = 0;
+    if (!vdrm_name_ok(g_virt_drm_drv)) copyval(g_virt_drm_drv, sizeof g_virt_drm_drv, "kgsl");
     g_nb = 0;
     addbind("/proc", 5);
     addbind("/sys", 4);

@@ -13,6 +13,7 @@
 #include "shim/state.h"     /* globals: rootfs, binds, virtual creds        */
 #include "shim/seccomp.h"   /* host seccomp workarounds (SIGSYS -> ENOSYS)  */
 #include "shim/init.h"      /* bind parsing, early init                     */
+#include "shim/drm_virt.h"  /* PRX_VIRT_DRM: fake render node, dma-heap dumb buffers (before path.h: tr_canon maps paths) */
 #include "shim/path.h"      /* guest <-> host path translation              */
 #include "shim/procfs.h"    /* fake /proc files, mountinfo                  */
 #include "shim/fs_open.h"   /* open / fopen / dlopen                        */

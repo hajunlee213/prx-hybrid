@@ -48,6 +48,8 @@
 #define N_renameat2 276
 #define N_getrandom 278
 #define N_memfd_create 279
+#define N_mmap 222
+#define N_ftruncate 46
 #define N_statx 291
 #define N_setxattr 5
 #define N_lsetxattr 6
@@ -73,6 +75,7 @@
 #define OFF_UID 24
 #define OFF_NLINK 20
 #define OFF_INO 8
+#define OFF_RDEV 32
 #elif defined(__x86_64__)
 #define N_fchdir 81
 #define N_read 0

@@ -56,12 +56,18 @@ static int stat_fake_proc(const char*p, void*buf) {
 static int do_stat(int dfd, const char*p, void*buf, int fl) {
     TR1(dfd, p, !(fl&AT_SYMLINK_NOFOLLOW)) long r = SC4(N_newfstatat, dfd, h1, buf, fl);
     if (proc_denied(r) && stat_fake_proc(p, buf)) return 0;
-    if (r == 0) fixstat_c(buf, g_user ? ((p && *p && h1[0] == '/') ? own_is_root_host(h1) : own_is_root_fd(dfd)) : 1);
+    if (r == 0) {
+        if (g_virt_drm) vdrm_fix_stat(buf);
+        fixstat_c(buf, g_user ? ((p && *p && h1[0] == '/') ? own_is_root_host(h1) : own_is_root_fd(dfd)) : 1);
+    }
     return (int) ret(r);
 }
 static int do_fstat(int fd, void*buf) {
     long r = SC3(N_fstat, fd, buf, 0);
-    if (r == 0) fixstat_c(buf, g_user ? own_is_root_fd(fd) : 1);
+    if (r == 0) {
+        if (g_virt_drm) vdrm_fix_stat(buf);
+        fixstat_c(buf, g_user ? own_is_root_fd(fd) : 1);
+    }
     return (int) ret(r);
 }
 #if defined(__i386__)
@@ -165,6 +171,7 @@ EXP int statx(int dfd, const char*p, int fl, unsigned mask, void*buf) {
     }
     if (r == 0) {
         char*c = (char*) buf;
+        if (g_virt_drm) vdrm_fix_statx(buf);
         u32*nl = (u32*)(c+16);
         if (g_l2n && *nl == 1 && (*(u32*) c&0x104) == 0x104) {
             u64 ma = *(u32*)(c+136), mi = *(u32*)(c+140);

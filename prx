@@ -88,6 +88,9 @@ Environment:
   PRX_CHROMIUM_FLAGS=L
                     Space-separated flags added to those programs (32 at most; GPU flags are left out
                     when the command line picks its own GPU mode)
+  PRX_VIRT_DRM=1    Virtual /dev/dri/renderD128 with fake sysfs, dumb buffers on dma-heap (aarch64, rootfs)
+  PRX_VIRT_DRM_DRIVER=NAME
+                    Driver name the virtual node reports (default kgsl; [a-z0-9_], 1 to 31 bytes)
   PRX_OPEN_AUTO=0|1 1 = auto-bind host prx-open socket dir when present (default 1)
   GLIBC_TUNABLES    Passed to the guest (default: glibc.pthread.rseq=0)
   PEMU_JIT=0        Disable the pemu JIT (pass into the guest with -e PEMU_JIT=0)
@@ -1319,6 +1322,10 @@ fi
 local -a chromium_envs=()
 if [ -n "${PRX_CHROMIUM_COMPAT+x}" ]; then chromium_envs+=(PRX_CHROMIUM_COMPAT="$PRX_CHROMIUM_COMPAT"); fi
 if [ -n "${PRX_CHROMIUM_FLAGS+x}" ]; then chromium_envs+=(PRX_CHROMIUM_FLAGS="$PRX_CHROMIUM_FLAGS"); fi
+# PRX_VIRT_DRM / PRX_VIRT_DRM_DRIVER (src/shim/drm_virt.h) are read from the caller the same way; -e VAR=... wins
+local -a virt_envs=()
+if [ -n "${PRX_VIRT_DRM+x}" ]; then virt_envs+=(PRX_VIRT_DRM="$PRX_VIRT_DRM"); fi
+if [ -n "${PRX_VIRT_DRM_DRIVER+x}" ]; then virt_envs+=(PRX_VIRT_DRM_DRIVER="$PRX_VIRT_DRM_DRIVER"); fi
 local -a launch=(
 env -i
 HOME="$home_val" USER="$user_val" LOGNAME="$user_val" SHELL="$gshell"
@@ -1331,6 +1338,7 @@ PRX_DNS="$cur_dns" PRX_FAKEROOT="$fake" PRX_VUSER="$vuser"
 PRX_TRACE="$trace" PRX_LOADER="$PL" PRX_NO_ARGV0="$NOARGV0"
 PRX_SECCOMP="$seccomp" GLIBC_TUNABLES="$tun"
 ${chromium_envs[@]+"${chromium_envs[@]}"}
+${virt_envs[@]+"${virt_envs[@]}"}
 ${ldenv[@]+"${ldenv[@]}"}
 ${term_envs[@]+"${term_envs[@]}"}
 ${tz_envs[@]+"${tz_envs[@]}"}

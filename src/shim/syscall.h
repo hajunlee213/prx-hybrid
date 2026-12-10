@@ -47,6 +47,13 @@ EXP long syscall(long n, ...) {
     case N_tkill:
         if (!kg_thread_ok("tkill", a, b)) return fail(EPERM);
         break;
+#if defined(__aarch64__)
+    /* drm_virt.h: raw ioctl/mmap take the same route as the libc entry points (virtual DRM fds and buffers) */
+    case N_ioctl:
+        return ioctl((int) a, (unsigned long) b, (void*) c);
+    case N_mmap:
+        return (long) mmap((void*) a, (size_t) b, (int) c, (int) d, (int) e, f);
+#endif
     case N_openat2:
         return openat2((int) a, (const char*) b, (const void*) c, (size_t) d);
     case N_readlinkat:

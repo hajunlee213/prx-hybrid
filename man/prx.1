@@ -228,6 +228,17 @@ enabled. Duplicate switches are skipped, and GPU-related flags are omitted when
 the command line explicitly overrides GPU mode (\fB\-\-disable\-gpu\fR,
 \fB\-\-use\-gl=\fR..., \fB\-\-use\-angle=\fR..., \fB\-\-in\-process\-gpu\fR).
 .TP
+.B PRX_VIRT_DRM
+Set to 1 to give the guest a virtual render node, \fB/dev/dri/renderD128\fR
+(character device 226:128), with the sysfs entries libdrm reads. Dumb buffers
+and PRIME export and import are backed by \fB/dev/dma_heap/system\fR (a memfd
+when no heap is usable). Only for rootfs sessions on aarch64; the rootfs must
+be writable, because the fake tree is kept in its \fI/dev/shm\fR. Default 0.
+.TP
+.B PRX_VIRT_DRM_DRIVER
+Driver name that the virtual node reports to DRM_IOCTL_VERSION. Letters,
+digits and underscores, 1 to 31 bytes; anything else gives \fIkgsl\fR.
+.TP
 .B PRX_OPEN_AUTO
 Desktop integration (optional). Set to 0 to disable automatically binding the
 host \fBprx-open\fR socket directory into \fI/tmp/prx-open\fR and

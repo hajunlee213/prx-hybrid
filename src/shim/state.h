@@ -35,6 +35,16 @@ static char g_sess[128];
 static int g_fake;
 /* PRX_ALLOW_KILL_ALL=1: kill_guard.h lets every kill()/killpg() through (the behaviour before the guard) */
 static int g_kill_all;
+/* PRX_VIRT_DRM=1: virtual /dev/dri/renderD128 and fake sysfs (drm_virt.h). PRX_VIRT_DRM_DRIVER: driver name that
+   DRM_IOCTL_VERSION reports (default kgsl). The buffer is 64 bytes, so an over-long name is rejected, not cut. The
+   feature is aarch64 only (VDRM_OK); elsewhere the flag stays 0. */
+#if defined(__aarch64__)
+#define VDRM_OK 1
+#else
+#define VDRM_OK 0
+#endif
+static int g_virt_drm;
+static char g_virt_drm_drv[64];
 static int g_trace;
 static u32 g_ruid, g_rgid;
 /* virtual credentials for --no-root-id (host user, setuid/sudo emulation) */
