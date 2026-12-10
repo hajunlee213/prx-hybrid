@@ -8,7 +8,8 @@
  * off; a listed program then goes to proot (exec.h, svc_wanted). PRX_SVCPATCH=list keeps it to the listed programs.
  * By default (auto) an unlisted dynamic program that is not Go is patched too when its own text has a svc #0 whose
  * number is a path syscall (svc_setup). The SIGTRAP handler then
- * emulates the trapped call: path syscalls go through the shim's syscall() translation, the rest run raw,
+ * emulates the trapped call: path syscalls and kill/tgkill/tkill go through the shim's syscall() (translation, and
+ * the kill_guard rules for the signal calls), the rest run raw,
  * and pc moves past the site.
  *  - A site whose number is statically known (movz x8|w8,#imm in straight line, <= 8 words up) and outside
  *    the patch set stays native.
@@ -113,9 +114,14 @@ static int svc_is_path(u64 nr) {
     }
     return 0;
 }
-/* the sites patched: path syscalls, plus sigaction/sigprocmask (SIGTRAP must stay virtual) */
+/* kill, tgkill and tkill: the trap sends them through syscall() too, so kill_guard judges them (not a path call, so
+   svc_scan's automatic patch does not count them) */
+static int svc_is_sig(u64 nr) {
+    return nr == N_kill || nr == N_tgkill || nr == N_tkill;
+}
+/* the sites patched: path syscalls, kill/tgkill/tkill, plus sigaction/sigprocmask (SIGTRAP must stay virtual) */
 static int svc_in_set(u64 nr) {
-    return svc_is_path(nr) || nr == N_rt_sigaction || nr == N_rt_sigprocmask;
+    return svc_is_path(nr) || svc_is_sig(nr) || nr == N_rt_sigaction || nr == N_rt_sigprocmask;
 }
 
 /* control flow, or an svc: x8 is not known straight-line past it */
@@ -368,7 +374,7 @@ static void svc_trap(int sig, void*info, void*ucv) {
         st_mask++;
         m &= ~(1ull << 4);                     /* never block SIGTRAP */
         r = sc(N_rt_sigprocmask, (long) regs[0], (long) &m, (long) regs[2], (long) regs[3], 0, 0);
-    } else if (svc_is_path(nr)) {
+    } else if (svc_is_path(nr) || svc_is_sig(nr)) {
         st_shim++;
         r = syscall((long) nr, (long) regs[0], (long) regs[1], (long) regs[2], (long) regs[3], (long) regs[4],
                     (long) regs[5]);

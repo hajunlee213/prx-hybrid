@@ -1340,6 +1340,13 @@ ${svc_envs[@]+"${svc_envs[@]}"}
 ${extra_envs[@]+"${extra_envs[@]}"}
 ${runner[@]+"${runner[@]}"} "$LD" --library-path "$LP" ${argv0opt[@]+"${argv0opt[@]}"} "${prog[@]}"
 )
+# Non-interactive login (no terminal on stdin, stdout or stderr) that is not a process group leader: the guest gets its
+# own session. setsid execs in place here (same pid, same exit status, stdin untouched), so the guest stops sharing the
+# caller's process group, the group kill_guard lets a guest signal. An interactive login keeps its controlling terminal
+# (SIGINT, SIGTSTP, SIGWINCH, /dev/tty). Without setsid the launch is unchanged.
+if [ "$pglead" = 0 ] && ! [ -t 0 ] && ! [ -t 1 ] && ! [ -t 2 ] && command -v setsid >/dev/null 2>&1; then
+launch=(setsid "${launch[@]}")
+fi
 trap : INT
 if [ -n "$wfd" ]; then
 (

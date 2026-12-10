@@ -33,6 +33,8 @@
 #define N_getpid 172
 #define N_getpgid 155
 #define N_kill 129
+#define N_tkill 130
+#define N_tgkill 131
 #define N_sched_setaffinity 122
 #define N_sched_getaffinity 123
 #define N_getppid 173
@@ -62,7 +64,6 @@
 #define N_inotify_add_watch 27
 /* svcpatch.h: signal, clone and mprotect numbers (aarch64 only) */
 #define N_clock_gettime 113
-#define N_tgkill 131
 #define N_rt_sigaction 134
 #define N_rt_sigprocmask 135
 #define N_rt_sigreturn 139
@@ -84,6 +85,8 @@
 #define N_getpid 39
 #define N_getpgid 121
 #define N_kill 62
+#define N_tkill 200
+#define N_tgkill 234
 #define N_sched_setaffinity 203
 #define N_sched_getaffinity 204
 #define N_execve 59
@@ -164,6 +167,8 @@
 #define N_getpid 20
 #define N_getpgid 132
 #define N_kill 37
+#define N_tkill 238
+#define N_tgkill 270
 #define N_getppid 64
 #define N_ioctl 54
 #define N_fcntl 55

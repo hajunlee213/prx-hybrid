@@ -39,6 +39,14 @@ EXP long syscall(long n, ...) {
         return do_open((int) a, (const char*) b, (int) c, (int) d);
     case N_kill:
         return kill((int) a, (int) b);
+    /* tgkill(tgid, tid, sig) and tkill(tid, sig): the kill() rules judge the id; a refused call fails with EPERM,
+       an allowed one falls through to the real syscall below */
+    case N_tgkill:
+        if (!kg_thread_ok("tgkill", a, c)) return fail(EPERM);
+        break;
+    case N_tkill:
+        if (!kg_thread_ok("tkill", a, b)) return fail(EPERM);
+        break;
     case N_openat2:
         return openat2((int) a, (const char*) b, (const void*) c, (size_t) d);
     case N_readlinkat:

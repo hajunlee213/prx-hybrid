@@ -127,6 +127,49 @@ if "$CCB" -w -o "$T/shim_unit" "$HERE/tests/shim_unit.c" 2>"$T/err" && "$T/shim_
 else
   cat "$T/err" >&2; fail "shim: >32 group members, >48 KiB passwd/group, IPv6 literals"
 fi
+# kill_guard on the host (no rootfs needed): its rules and the kill/tgkill/tkill/sigqueue hooks, against a process in
+# its own session (the victim) and a pid that has exited (ESRCH passes through)
+setsid sleep 300 & KG_ALIVE=$!
+sh -c 'exit 0' & KG_DEAD=$!; wait "$KG_DEAD" 2>/dev/null || true
+{ printf '#include "%s/src/prx.c"\n' "$HERE"; cat <<'EOF'
+extern int printf(const char*, ...);
+static int bad;
+#define CHK(c, msg) do { if (c) printf("ok   - %s\n", msg); else { printf("FAIL - %s\n", msg); bad++; } } while (0)
+static long num(const char*s) { long v = 0; while (*s >= '0' && *s <= '9') v = v*10 + (*s++ - '0'); return v; }
+int main(int argc, char**argv) {
+    long alive, dead, self = (long) sc(N_getpid, 0, 0, 0, 0, 0, 0);
+    if (argc < 3) return 255;
+    alive = num(argv[1]);
+    dead = num(argv[2]);
+    CHK(kg_pid_ok(-1, 0) == 0, "kill(-1, 0) is refused");
+    CHK(kg_pid_ok(-1, 15) == 0, "kill(-1, SIGTERM) is refused");
+    CHK(kg_pid_ok(0, 15) == 1, "kill(0, SIGTERM) is allowed");
+    CHK(kg_proc_ok(self, 15) == 1, "kill(self, SIGTERM) is allowed");
+    CHK(kg_proc_ok(alive, 0) == 1, "signal 0 to a host process of another session is allowed");
+    CHK(kg_proc_ok(alive, 15) == 0, "SIGTERM to a host process of another session is refused");
+    CHK(kg_pid_ok(-alive, 15) == 0, "killpg of another session's group is refused");
+    CHK(kg_proc_ok(dead, 15) == 1, "a pid that has exited passes (the kernel answers ESRCH)");
+    g_kill_all = 1;
+    CHK(kg_check("kill", -1, -1, 15) == 1, "PRX_ALLOW_KILL_ALL=1 lets kill(-1) through");
+    g_kill_all = 0;
+    CHK(tgkill((int) self, (int) self, 0) == 0, "tgkill to self with signal 0 is allowed");
+    CHK(tgkill((int) alive, (int) alive, 15) == -1 && geterr() == EPERM, "tgkill to a host process is refused with EPERM");
+    CHK(sigqueue((int) alive, 15, 0) == -1 && geterr() == EPERM, "sigqueue to a host process is refused with EPERM");
+    CHK(syscall(N_kill, alive, 15L) == -1 && geterr() == EPERM, "raw kill syscall to a host process is refused with EPERM");
+    CHK(syscall(N_tgkill, alive, alive, 15L) == -1 && geterr() == EPERM, "raw tgkill syscall to a host process is refused with EPERM");
+    CHK(syscall(N_tkill, alive, 15L) == -1 && geterr() == EPERM, "raw tkill syscall to a host process is refused with EPERM");
+    CHK(syscall(N_tkill, self, 0L) == 0, "raw tkill to self with signal 0 is allowed");
+    return bad;
+}
+EOF
+} > "$T/kg_unit.c"
+if "$CCB" -w -o "$T/kg_unit" "$T/kg_unit.c" 2>"$T/kg.err" && "$T/kg_unit" "$KG_ALIVE" "$KG_DEAD" > "$T/kg.out" 2>>"$T/kg.err"; then
+  ok "kill_guard (host side): pid, group and hook rules, PRX_ALLOW_KILL_ALL, raw syscalls"
+else
+  cat "$T/kg.out" "$T/kg.err" >&2; fail "kill_guard (host side): pid, group and hook rules, PRX_ALLOW_KILL_ALL, raw syscalls"
+fi
+kill -0 "$KG_ALIVE" 2>/dev/null && ok "kill_guard (host side): the victim process is still alive" || fail "kill_guard (host side): the victim process was signalled"
+kill -KILL "$KG_ALIVE" 2>/dev/null || true; wait "$KG_ALIVE" 2>/dev/null || true
 else
   ok "shim_unit: skipped (non-glibc host libc)"
 fi
@@ -919,6 +962,83 @@ if grep -qxF 'env=PRX_CHROMIUM_COMPAT=0' "$IG/lp3" && grep -qxF 'env=PRX_CHROMIU
 PRX_CHROMIUM_FLAGS=from-host "$PRX" login "$ISS_LPN" -e PRX_CHROMIUM_FLAGS=from-e -- x > "$IG/lp4" 2>&1 || true
 if grep -qxF 'env=PRX_CHROMIUM_FLAGS=from-e' "$IG/lp4" && ! grep -q from-host "$IG/lp4"; then ok "login: -e PRX_CHROMIUM_FLAGS wins over the caller's value"; else cat "$IG/lp4" >&2; fail "login: -e PRX_CHROMIUM_FLAGS wins over the caller's value"; fi
 "$PRX" remove "$ISS_LPN" >/dev/null 2>&1 || true
+# kill_guard in a real glibc guest: bash's kill builtin goes through the shim's kill(). The victim is a host process in
+# its own session, so it is neither in the guest's group nor a guest process
+setsid sleep 300 & KG_D=$!
+iss_run 'kill -0 -1 2>&1; echo rc=$?' > "$IG/kg1" 2>&1 || true
+if grep -qF 'prx: blocked kill(-1, 0)' "$IG/kg1" && grep -qxF 'rc=1' "$IG/kg1"; then ok "kill_guard: kill -0 -1 in the guest is refused with EPERM"; else cat "$IG/kg1" >&2; fail "kill_guard: kill -0 -1 in the guest is refused with EPERM"; fi
+iss_run "kill -TERM $KG_D 2>&1; echo rc=\$?" > "$IG/kg2" 2>&1 || true
+if grep -qxF 'rc=1' "$IG/kg2" && kill -0 "$KG_D" 2>/dev/null; then ok "kill_guard: kill -TERM to a host process is refused and the process lives"; else cat "$IG/kg2" >&2; fail "kill_guard: kill -TERM to a host process is refused and the process lives"; fi
+iss_run "kill -0 $KG_D 2>&1; echo rc=\$?" > "$IG/kg3" 2>&1 || true
+if grep -qxF 'rc=0' "$IG/kg3"; then ok "kill_guard: kill -0 to a host process is allowed"; else cat "$IG/kg3" >&2; fail "kill_guard: kill -0 to a host process is allowed"; fi
+iss_run 'sleep 100 & c=$!; kill -TERM $c 2>&1; echo rc=$?' > "$IG/kg4" 2>&1 || true
+if grep -qxF 'rc=0' "$IG/kg4"; then ok "kill_guard: the guest's own child is signalled"; else cat "$IG/kg4" >&2; fail "kill_guard: the guest's own child is signalled"; fi
+iss_run 'kill -0 -1 2>&1; echo rc=$?' PRX_ALLOW_KILL_ALL=1 > "$IG/kg5" 2>&1 || true
+if grep -qxF 'rc=0' "$IG/kg5"; then ok "kill_guard: PRX_ALLOW_KILL_ALL=1 allows kill -0 -1"; else cat "$IG/kg5" >&2; fail "kill_guard: PRX_ALLOW_KILL_ALL=1 allows kill -0 -1"; fi
+kill -KILL "$KG_D" 2>/dev/null || true; wait "$KG_D" 2>/dev/null || true
+# non-interactive login (stdin is a pipe, no terminal): the guest leads its own session and process group, the stdin
+# pipe reaches it and its exit status comes back. The guest is a small probe that prints its ids, copies stdin, exits 7.
+PG_N=iss-pg; PG_T="$IG/pg"
+mkdir -p "$PG_T/lib" "$PG_T/usr/bin" "$PG_T/usr/lib/aarch64-linux-gnu" "$PG_T/etc"
+cp -L "$ISS_LD" "$PG_T/lib/ld-linux-aarch64.so.1"
+cp -L "$ISS_LIBC" "$PG_T/usr/lib/aarch64-linux-gnu/libc.so.6"
+echo 'PRETTY_NAME="prx pgid probe"' > "$PG_T/etc/os-release"
+cat > "$IG/pgprobe.c" <<'EOF'
+/* pgprobe.c - glibc test guest for tests/smoke.sh: prints "pid= pgid= sid=", copies stdin to stdout, exits 7.
+ * Freestanding aarch64, linked against libc.so.6 only so that ld.so maps libc (as tests/dynargs.c). */
+static long sys4(long n, long a, long b, long c) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+    return x0;
+}
+static void put(const char*s) {
+    long n = 0;
+    while (s[n]) n++;
+    sys4(64, 1, (long) s, n);
+}
+static void putnum(long v) {
+    char b[24];
+    int i = sizeof b - 1;
+    b[i] = 0;
+    do {
+        b[--i] = (char) ('0' + v % 10);
+        v /= 10;
+    } while (v);
+    put(b + i);
+}
+__asm__(".text\n.global _start\n_start:\n mov x0, sp\n bl pg_main\n");
+void pg_main(long*sp) __attribute__((noreturn, used));
+void pg_main(long*sp) {
+    char buf[256];
+    long n;
+    (void) sp;
+    put("pid="); putnum(sys4(172, 0, 0, 0));
+    put(" pgid="); putnum(sys4(155, 0, 0, 0));
+    put(" sid="); putnum(sys4(156, 0, 0, 0));
+    put("\n");
+    while ((n = sys4(63, 0, (long) buf, sizeof buf)) > 0) sys4(64, 1, (long) buf, n);
+    sys4(94, 7, 0, 0);
+    for (;;) {
+    }
+}
+EOF
+if "${ISS_CC[@]}" -o "$PG_T/usr/bin/bash" "$IG/pgprobe.c" "$ISS_LIBC" 2>"$IG/cc.err" && tar -C "$PG_T" -czf "$IG/pg.tgz" . && "$PRX" install "$PG_N" "$IG/pg.tgz" >/dev/null 2>&1; then
+  rc=0; echo hi | "$PRX" login "$PG_N" -- x > "$IG/pg1" 2>"$IG/pg1.err" || rc=$?
+  gl="$(sed -n 's/^pid=\([0-9]*\) pgid=\([0-9]*\) sid=\([0-9]*\)$/\1 \2 \3/p' "$IG/pg1" | head -n 1)"
+  caller_pg="$(awk '{print $5}' "/proc/$$/stat")"
+  read -r gp gpg gs <<< "$gl" || true
+  if [ "$rc" = 7 ] && grep -qxF hi "$IG/pg1" && [ -n "$gp" ] && [ "$gpg" = "$gp" ] && [ "$gs" = "$gp" ] && [ "$gpg" != "$caller_pg" ]; then
+    ok "login, non-interactive: the guest leads its own session and process group, stdin reaches it, exit status 7 is kept"
+  else
+    cat "$IG/pg1" "$IG/pg1.err" >&2; echo "rc=$rc caller_pgid=$caller_pg" >&2; fail "login, non-interactive: the guest leads its own session and process group, stdin reaches it, exit status 7 is kept"
+  fi
+  "$PRX" remove "$PG_N" >/dev/null 2>&1 || true
+else
+  cat "$IG/cc.err" >&2; fail "login, non-interactive: build or install the pgid probe"
+fi
 else
 ok "issue3 checks: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
 fi

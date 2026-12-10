@@ -1,17 +1,26 @@
-/* kill_guard.h - kill(), killpg() and libc syscall(SYS_kill): a guest may signal only groups it owns.
- * Part of the prx shim (unity build: included by src/prx.c, not a standalone header).
+/* kill_guard.h - kill(), killpg(), tgkill(), sigqueue() and libc syscall(SYS_kill/tgkill/tkill): a guest may
+ * signal only processes and groups it owns. Part of the prx shim (unity build: included by src/prx.c).
  *
  * Why: kill(-1, sig) from a guest signalled every process of the Termux uid (the Termux app, Claude Code,
  * tmux). Rules, with pid = the kill() argument (killpg(g, s) is kill(-g, s)):
  *   pid == -1          blocked, signal 0 included (EPERM)
- *   pid == 0, pid > 0  allowed, as before
+ *   pid == 0           allowed (the caller's own group)
+ *   pid > 0            allowed when sig == 0 (liveness probe), when pid is the caller, when pid is in the caller's
+ *                      process group (static and Go children of the guest job), or when pid's own environment has
+ *                      PRX_ROOTFS or PRX_SESSION (a guest process). Otherwise blocked. A pid that does not exist
+ *                      passes, so the kernel answers ESRCH.
  *   pid < -1           group -pid is allowed when it is the caller's own process group, or when its leader
  *                      process has PRX_ROOTFS or PRX_SESSION in /proc/<leader>/environ (a guest group).
  *                      A group whose leader cannot be read (gone, zombie, other uid) is blocked.
+ * tgkill(tgid, tid, sig) is judged by its tgid as kill(tgid, sig); tgid <= 0 is passed on (the kernel's EINVAL).
+ * tkill(tid, sig) is judged the same way by its tid (a thread id; getpgid and /proc/<tid> work for threads).
+ * sigqueue(pid, sig, v) is judged as kill(pid, sig).
  * PRX_ALLOW_KILL_ALL=1 turns the guard off. Each block writes one line to stderr and appends it to KG_LOG.
  * The log is written with raw syscalls, so KG_LOG is a host path and is not translated.
- * Not covered: raw svc kill sites (svcpatch.h patches only path calls and sigaction/sigprocmask). */
+ * Raw svc sites: svcpatch.h routes trapped kill, tgkill and tkill through syscall() below, so they hit these
+ * rules too (aarch64 dynamic programs that the svc patch covers). Static binaries and Go raw svc are not covered. */
 #define KG_LOG "/data/data/com.termux/files/usr/tmp/prx-kill-guard.log"
+#define ESRCH 3   /* kg_proc_ok: a pid that does not exist is left to the kernel (ESRCH) */
 
 extern long time(long*);
 
@@ -84,20 +93,21 @@ static long kg_read(const char*path, char*buf, long cap) {
     return n;
 }
 
-/* 1 when the group pgid has a leader whose initial environment carries PRX_ROOTFS or PRX_SESSION.
+/* 1 when process pid has PRX_ROOTFS or PRX_SESSION in its initial environment (/proc/<pid>/environ).
    The environment is scanned as a stream in 4 KiB chunks: a guest environment can be 60 KiB or more
-   (PRX_LIBPATH alone is about 30 KiB and comes before PRX_ROOTFS), so no fixed window is used.
-   An unreadable leader fails closed (blocked). */
-static int kg_guest_group(long pgid) {
+   (PRX_LIBPATH alone is about 30 KiB), so no fixed window is used. The scan does not depend on the order of the
+   variables; the login and exec paths do set PRX_ROOTFS before PRX_LIBPATH, which is incidental.
+   An unreadable process fails closed (0). kg_pid_ok uses it for a process (pid > 0) and for a group leader. */
+static int kg_guest_proc(long pid) {
     static const char k1[] = "PRX_ROOTFS=";
     static const char k2[] = "PRX_SESSION=";
     char path[48], buf[4096];
     size_t n = 0;
     long fd, r, i, pos = 0;
     int m1 = 1, m2 = 1, found = 0;
-    if (pgid <= 0) return 0;
+    if (pid <= 0) return 0;
     n += kg_put(path + n, "/proc/");
-    n += kg_num(path + n, pgid);
+    n += kg_num(path + n, pid);
     n += kg_put(path + n, "/environ");
     path[n] = 0;
     fd = SC4(N_openat, AT_FDCWD, path, O_RDONLY|O_CLOEXEC, 0);
@@ -120,14 +130,27 @@ static int kg_guest_group(long pgid) {
     return found;
 }
 
-/* 1 when kill(pid, ...) may go ahead */
-static int kg_pid_ok(long pid) {
+/* 1 when the process pid (> 0) may get signal sig. Signal 0 only probes, so it is always allowed; a pid that does not
+   exist is allowed too, and the kernel answers ESRCH. */
+static int kg_proc_ok(long pid, long sig) {
+    long pg;
+    if (sig == 0) return 1;
+    if (pid == (long) sc(N_getpid, 0, 0, 0, 0, 0, 0)) return 1;
+    pg = (long) sc(N_getpgid, pid, 0, 0, 0, 0, 0);
+    if (pg == -ESRCH) return 1;
+    if (pg == (long) sc(N_getpgid, 0, 0, 0, 0, 0, 0)) return 1;
+    return kg_guest_proc(pid);
+}
+
+/* 1 when kill(pid, sig) may go ahead */
+static int kg_pid_ok(long pid, long sig) {
     long pgid;
     if (pid == -1) return 0;
-    if (pid >= 0) return 1;
+    if (pid == 0) return 1;
+    if (pid > 0) return kg_proc_ok(pid, sig);
     pgid = -pid;
     if (pgid == (long) sc(N_getpgid, 0, 0, 0, 0, 0, 0)) return 1;
-    return kg_guest_group(pgid);
+    return kg_guest_proc(pgid);
 }
 
 /* one line per block: prx: blocked kill(pid, sig): <UTC time> caller_pid=N comm=NAME cmd=ARGV */
@@ -164,9 +187,16 @@ static void kg_report(const char*call, long arg, long sig) {
 }
 
 static int kg_check(const char*call, long arg, long pid, long sig) {
-    if (g_kill_all || kg_pid_ok(pid)) return 1;
+    if (g_kill_all || kg_pid_ok(pid, sig)) return 1;
     kg_report(call, arg, sig);
     return 0;
+}
+
+/* tgkill(tgid, tid, sig) and tkill(tid, sig) name a process (or a thread of one) by its id: the kill() rules apply to
+   that id. An id <= 0 is passed on, so the kernel refuses it (EINVAL) as it would without the guard. */
+static int kg_thread_ok(const char*call, long id, long sig) {
+    if (id <= 0 || g_kill_all) return 1;
+    return kg_check(call, id, id, sig);
 }
 
 EXP int kill(int pid, int sig) {
@@ -182,4 +212,23 @@ EXP int killpg(int pgrp, int sig) {
     if (!kg_check("killpg", pgrp, -(long) pgrp, sig)) return (int) fail(EPERM);
     if (!f) f = nextsym("killpg");
     return f(pgrp, sig);
+}
+
+/* When the next libc has no tgkill symbol (dlsym returns NULL), the raw syscall runs instead: N_tgkill is in sysnum.h
+   for every target, so the fallback is available everywhere the shim builds. */
+EXP int tgkill(int tgid, int tid, int sig) {
+    static int(*f)(int, int, int);
+    if (!kg_thread_ok("tgkill", tgid, sig)) return (int) fail(EPERM);
+    if (!f) f = nextsym("tgkill");
+    if (!f) return (int) ret(sc(N_tgkill, tgid, tid, sig, 0, 0, 0));
+    return f(tgid, tid, sig);
+}
+
+/* sigqueue() is judged as kill(pid, sig). It has no raw-syscall fallback here: glibc and bionic export it. */
+EXP int sigqueue(int pid, int sig, const void*value) {
+    static int(*f)(int, int, const void*);
+    if (!kg_check("sigqueue", pid, pid, sig)) return (int) fail(EPERM);
+    if (!f) f = nextsym("sigqueue");
+    if (!f) return (int) fail(ENOSYS);
+    return f(pid, sig, value);
 }
