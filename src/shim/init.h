@@ -58,6 +58,7 @@ static void prx_do_init(char**envp) {
     g_svc_enabled = 1;
     g_svc_auto = 1;
     g_svc_dbg = 0;
+    g_kill_all = 0;
     for (char**e = envp; e && *e; e++) {
         const char*s = *e;
         if (envmatch(s, "PRX_ROOTFS")) copyval(g_root, PM, s+11);
@@ -71,6 +72,7 @@ static void prx_do_init(char**envp) {
         else if (envmatch(s, "PRX_CHROMIUM_COMPAT")) g_chromium_compat = !(s[20] == '0' && s[21] == 0);
         else if (envmatch(s, "PRX_CHROMIUM_FLAGS")) copyval(g_chromium_flags, sizeof g_chromium_flags, s+19);
         else if (envmatch(s, "PRX_SESSION")) copyval(g_sess, sizeof g_sess, s+12);
+        else if (envmatch(s, "PRX_ALLOW_KILL_ALL")) g_kill_all = (s[19] == '1');
         else if (envmatch(s, "PRX_NO_ARGV0")) g_noargv0 = (s[13] == '1');
         else if (envmatch(s, "PRX_SECCOMP")) g_seccomp = (s[12] != '0');
         else if (envmatch(s, "PRX_TRACE")) g_trace = (s[10] == '1');

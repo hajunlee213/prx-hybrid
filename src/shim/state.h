@@ -33,6 +33,8 @@ static int g_chromium_compat = 1;
 static char g_chromium_flags[2048];
 static char g_sess[128];
 static int g_fake;
+/* PRX_ALLOW_KILL_ALL=1: kill_guard.h lets every kill()/killpg() through (the behaviour before the guard) */
+static int g_kill_all;
 static int g_trace;
 static u32 g_ruid, g_rgid;
 /* virtual credentials for --no-root-id (host user, setuid/sudo emulation) */

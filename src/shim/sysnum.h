@@ -31,6 +31,8 @@
 #define N_capget 90
 #define N_capset 91
 #define N_getpid 172
+#define N_getpgid 155
+#define N_kill 129
 #define N_sched_setaffinity 122
 #define N_sched_getaffinity 123
 #define N_getppid 173
@@ -80,6 +82,8 @@
 #define N_ioctl 16
 #define N_pread64 17
 #define N_getpid 39
+#define N_getpgid 121
+#define N_kill 62
 #define N_sched_setaffinity 203
 #define N_sched_getaffinity 204
 #define N_execve 59
@@ -158,6 +162,8 @@
 #define N_chdir 12
 #define N_lseek 19
 #define N_getpid 20
+#define N_getpgid 132
+#define N_kill 37
 #define N_getppid 64
 #define N_ioctl 54
 #define N_fcntl 55

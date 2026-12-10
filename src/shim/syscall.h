@@ -37,6 +37,8 @@ EXP long syscall(long n, ...) {
 #endif
     case N_openat:
         return do_open((int) a, (const char*) b, (int) c, (int) d);
+    case N_kill:
+        return kill((int) a, (int) b);
     case N_openat2:
         return openat2((int) a, (const char*) b, (const void*) c, (size_t) d);
     case N_readlinkat:
