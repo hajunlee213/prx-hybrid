@@ -20,7 +20,7 @@ fi
 PRX_APPS_CONF="${PRX_APPS_CONF:-$HOME/.config/prx-apps.conf}"
 if [ -r "$PRX_APPS_CONF" ]; then
   _prx_keep=""
-  for _prx_v in PRX_APP_DISTRO PRX_APP_LANG PRX_APP_LC_ALL PRX_BIN PRX_HOME; do
+  for _prx_v in PRX_APP_DISTRO PRX_APP_LANG PRX_APP_LC_ALL PRX_APP_DISPLAY PRX_BIN PRX_HOME; do
     if [ "${!_prx_v+set}" = set ]; then
       _prx_keep="$_prx_keep $_prx_v"
       eval "_prx_saved_$_prx_v=\${$_prx_v}"
@@ -35,7 +35,7 @@ if [ -r "$PRX_APPS_CONF" ]; then
 fi
 
 PFX="${PREFIX:-/data/data/com.termux/files/usr}"
-DISTRO="${PRX_APP_DISTRO:-debian}"
+DISTRO="${PRX_APP_DISTRO:-ubuntu}"
 PRX_HOME="${PRX_HOME:-$HOME/.local/share/prx}"
 if [ -z "${PRX_BIN:-}" ]; then
   if [ -x "$HOME/.local/bin/prx" ]; then
@@ -47,6 +47,9 @@ fi
 APP_LANG="${PRX_APP_LANG:-ko_KR.UTF-8}"
 APP_LC_ALL="${PRX_APP_LC_ALL:-${PRX_APP_LANG:-ko_KR.UTF-8}}"
 NOGPU="${PRX_NOGPU:-0}"
+# 화면 모드: auto(기본) | x11 | wayland. auto = Anland KWin 세션에서도 X 소켓이 있으면 x11(Xwayland).
+#   x11 이 기본인 이유: 게스트 Wayland 앱은 한글(nimf)이 안 되고, 게스트 Vulkan(wgpu) 앱은 dmabuf 가져오기가 실패한다 (2026-12-10).
+DISPLAY_MODE="${PRX_APP_DISPLAY:-auto}"
 USE_DBUS=1
 ACTION=run
 DBUS_SOCK_GUEST=/tmp/xdg/prx-run-dbus.sock
@@ -60,9 +63,11 @@ Usage:
   prx-run [options] [--] command [args...]
 
 Options:
-  --distro NAME     container to use (default: $PRX_APP_DISTRO or debian)
+  --distro NAME     container to use (default: $PRX_APP_DISTRO or ubuntu)
   --nogpu           software rendering (same as PRX_NOGPU=1)
   --no-dbus         do not use the shared session D-Bus
+  --x11             force X11 (Xwayland on Anland KWin); default when an X socket exists
+  --wayland         force native Wayland on Anland KWin (no Korean input via nimf)
   --dbus-ensure     start the shared D-Bus if needed, then exit 0
   --dbus-status     print shared D-Bus status; exit 0 if running, 1 if stopped
   --dbus-stop       stop the shared D-Bus and remove its socket/pidfile
@@ -81,6 +86,8 @@ while [ $# -gt 0 ]; do
     --distro=*)    DISTRO="${1#--distro=}"; shift ;;
     --nogpu)       NOGPU=1; shift ;;
     --no-dbus)     USE_DBUS=0; shift ;;
+    --x11)         DISPLAY_MODE=x11; shift ;;
+    --wayland)     DISPLAY_MODE=wayland; shift ;;
     --dbus-ensure) ACTION=dbus-ensure; shift ;;
     --dbus-status) ACTION=dbus-status; shift ;;
     --dbus-stop)   ACTION=dbus-stop; shift ;;
@@ -155,7 +162,9 @@ ensure_shared_dbus() {
   else
     dbus_clean_stale
     local dbus_binds=()
-    [ -d "$PFX/tmp/nimf" ] && dbus_binds+=(-b "$PFX/tmp/nimf:/tmp/nimf")
+    for d in "$PFX/tmp/run/nimf" "$PFX/tmp/nimf"; do
+      [ -S "$d/socket" ] && { dbus_binds+=(-b "$d:/tmp/nimf"); break; }
+    done
     [ -n "${X11_SOCK_DIR:-}" ] && [ -d "$X11_SOCK_DIR" ] && dbus_binds+=(-b "$X11_SOCK_DIR:/tmp/.X11-unix")
 
     # dbus-daemon runs with --nofork so `prx login` stays alive as the session owner: prx_reap()
@@ -220,7 +229,13 @@ esac
 
 binds=()
 [ -n "$X11_SOCK_DIR" ] && binds+=(-b "$X11_SOCK_DIR:/tmp/.X11-unix")
-[ -d "$PFX/tmp/nimf" ] && binds+=(-b "$PFX/tmp/nimf:/tmp/nimf" -b "$PFX/tmp/nimf:/tmp/xdg/nimf")
+# nimf 소켓 위치: Termux:X11 세션은 $PFX/tmp/nimf, Anland KWin(Wayland) 세션은 XDG_RUNTIME_DIR 이 $PFX/tmp/run 이라 $PFX/tmp/run/nimf.
+nimf_dir=""
+for d in "$PFX/tmp/run/nimf" "$PFX/tmp/nimf"; do
+  [ -S "$d/socket" ] && { nimf_dir="$d"; break; }
+done
+[ -z "$nimf_dir" ] && [ -d "$PFX/tmp/nimf" ] && nimf_dir="$PFX/tmp/nimf"
+[ -n "$nimf_dir" ] && binds+=(-b "$nimf_dir:/tmp/nimf" -b "$nimf_dir:/tmp/xdg/nimf")
 [ -d "$PFX/tmp/prx-open" ] && binds+=(-b "$PFX/tmp/prx-open:/tmp/prx-open" -b "$PFX/tmp/prx-open:/tmp/xdg/prx-open")
 
 GPU=0
@@ -238,6 +253,69 @@ if [ "${PRX_APP_EXTRA_BINDS+set}" = set ]; then
   done
 fi
 
+# Wayland (Anland KWin): 호스트 Wayland/PulseAudio 소켓이 있을 때만 게스트 /tmp/xdg 로 바인드한다.
+# 바인드 대상은 게스트 rootfs 안에 있어야 하므로 호스트에서 빈 파일을 미리 만든다.
+ensure_bind_target() {
+  [ -e "$1" ] && return 0
+  mkdir -p "$(dirname "$1")" && : > "$1"
+}
+# X 디스플레이 번호: DISPLAY 에 맞는 소켓이 없으면 있는 소켓 중 첫 번째.
+x11_num="${DISPLAY:-:0}"; x11_num="${x11_num##*:}"; x11_num="${x11_num%%.*}"
+case "$x11_num" in ''|*[!0-9]*) x11_num=0 ;; esac
+if [ -n "$X11_SOCK_DIR" ] && [ ! -S "$X11_SOCK_DIR/X$x11_num" ]; then
+  for s in "$X11_SOCK_DIR"/X[0-9]*; do [ -S "$s" ] && { x11_num="${s##*/X}"; break; }; done
+fi
+HAVE_X=0
+[ -n "$X11_SOCK_DIR" ] && [ -S "$X11_SOCK_DIR/X$x11_num" ] && HAVE_X=1
+HAVE_WL=0
+[ -S "$PFX/tmp/run/wayland-0" ] && HAVE_WL=1
+case "$DISPLAY_MODE" in
+  x11)     WAYLAND=0 ;;
+  wayland) WAYLAND=$HAVE_WL; [ "$HAVE_WL" = 1 ] || echo "prx-run: warning: --wayland but no $PFX/tmp/run/wayland-0; using X11" >&2 ;;
+  *)       if [ "$HAVE_X" = 1 ]; then WAYLAND=0; else WAYLAND=$HAVE_WL; fi ;;
+esac
+if [ "$WAYLAND" = 1 ]; then
+  ensure_bind_target "$ROOTFS/tmp/xdg/wayland-0"
+  binds+=(-b "$PFX/tmp/run/wayland-0:/tmp/xdg/wayland-0")
+fi
+# X 쿠키: Anland KWin 의 Xwayland 는 인증이 필요하다. chrome-prx 와 같은 방식으로 FamilyWild(ffff) 사본을
+# 만들어 게스트 /tmp/xdg/Xauthority 로 바인드한다. 쿠키가 없으면(termux-x11 -ac) 아무것도 하지 않는다.
+XAUTH_ENV=()
+if [ "$WAYLAND" = 0 ] && [ "$HAVE_WL" = 1 ]; then
+  xauth_src=""
+  if [ -n "${XAUTHORITY:-}" ] && [ -f "$XAUTHORITY" ]; then
+    xauth_src="$XAUTHORITY"
+  else
+    for f in "$PFX"/tmp/run/xauth_*; do
+      [ -f "$f" ] || continue
+      if [ -z "$xauth_src" ] || [ "$f" -nt "$xauth_src" ]; then xauth_src="$f"; fi
+    done
+  fi
+  xauth_bind="$xauth_src"
+  if [ -n "$xauth_src" ] && command -v xauth >/dev/null 2>&1; then
+    wild="$PFX/tmp/run/prx-run-xauth"
+    tmp="$wild.tmp$$"
+    rm -f "$tmp"
+    if ( umask 077; xauth -f "$xauth_src" nlist ":$x11_num" 2>/dev/null | sed 's/^..../ffff/' | xauth -f "$tmp" nmerge - >/dev/null 2>&1 ) && [ -s "$tmp" ]; then
+      chmod 600 "$tmp" && mv -f "$tmp" "$wild" && xauth_bind="$wild"
+    fi
+    rm -f "$tmp"
+  fi
+  if [ -n "$xauth_bind" ]; then
+    ensure_bind_target "$ROOTFS/tmp/xdg/Xauthority"
+    binds+=(-b "$xauth_bind:/tmp/xdg/Xauthority")
+    XAUTH_ENV=("XAUTHORITY=/tmp/xdg/Xauthority")
+  else
+    echo "prx-run: warning: no X cookie in $PFX/tmp/run; X connection may fail (Authorization required)" >&2
+  fi
+fi
+pulse_server="${PULSE_SERVER:-tcp:127.0.0.1}"
+if [ -S "$PFX/tmp/run/anland-pulse/native" ]; then
+  ensure_bind_target "$ROOTFS/tmp/xdg/anland-pulse/native"
+  binds+=(-b "$PFX/tmp/run/anland-pulse/native:/tmp/xdg/anland-pulse/native")
+  pulse_server=unix:/tmp/xdg/anland-pulse/native
+fi
+
 DBUS_OK=0
 if [ "$USE_DBUS" = 1 ]; then
   if ensure_shared_dbus; then DBUS_OK=1; fi
@@ -245,7 +323,7 @@ fi
 
 # Guest environment, matching xfce-session-start.
 envs=(
-  "DISPLAY=${DISPLAY:-:0}"
+  "DISPLAY=:$x11_num"
   "HOME=/root"
   "LANG=$APP_LANG"
   "LC_ALL=$APP_LC_ALL"
@@ -254,20 +332,29 @@ envs=(
   "XDG_RUNTIME_DIR=/tmp/xdg"
   "XDG_CONFIG_HOME=/root/.config"
   "XDG_DATA_DIRS=/usr/local/share:/usr/share"
-  "GTK_IM_MODULE=nimf"
-  "QT_IM_MODULE=nimf"
-  "XMODIFIERS=@im=nimf"
   "NO_AT_BRIDGE=1"
-  "PULSE_SERVER=${PULSE_SERVER:-tcp:127.0.0.1}"
-  "ELECTRON_DISABLE_SANDBOX=1"
+  "PULSE_SERVER=$pulse_server"
+  # 공통: prx 게스트에는 /dev/fuse(AppImage FUSE 마운트)와 userns/setuid 샌드박스가 없다.
+  "APPIMAGE_EXTRACT_AND_RUN=1"
+  "ELECTRON_DISABLE_SANDBOX=${ELECTRON_DISABLE_SANDBOX:-1}"
   "QTWEBENGINE_DISABLE_SANDBOX=1"
   "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1"
 )
+# 입력기: nimf 소켓이 실제로 있을 때만 nimf 를 쓴다 (tnland/Termux:X11 호환, 소켓 없으면 nimf 를 강제하지 않는다).
+# 소켓이 없으면 호스트/세션이 지정한 IM 값(fcitx 등)만 게스트로 넘긴다.
+NIMF_SOCK=0
+[ -n "$nimf_dir" ] && [ -S "$nimf_dir/socket" ] && NIMF_SOCK=1
+if [ "$NIMF_SOCK" = 1 ]; then
+  envs+=("GTK_IM_MODULE=nimf" "QT_IM_MODULE=nimf" "XMODIFIERS=@im=nimf")
+else
+  [ -n "${GTK_IM_MODULE:-}" ] && envs+=("GTK_IM_MODULE=$GTK_IM_MODULE")
+  [ -n "${QT_IM_MODULE:-}" ] && envs+=("QT_IM_MODULE=$QT_IM_MODULE")
+  [ -n "${XMODIFIERS:-}" ] && envs+=("XMODIFIERS=$XMODIFIERS")
+fi
+
 if [ "$GPU" = 1 ]; then
   envs+=(
     "GSK_RENDERER=vulkan"
-    "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
-    "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
     "PRX_CHROMIUM_FLAGS=--test-type --disable-crash-reporter --ignore-gpu-blocklist --use-gl=angle --use-angle=vulkan --enable-features=Vulkan"
   )
 else
@@ -279,9 +366,36 @@ else
     "PRX_CHROMIUM_FLAGS=--test-type --disable-crash-reporter"
   )
 fi
+# Vulkan ICD (freedreno/kgsl): GPU 모드이고 LIBGL_ALWAYS_SOFTWARE!=1 이고 게스트에 ICD 파일이 있을 때만 지정한다.
+FREEDRENO_ICD=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json
+if [ "$GPU" = 1 ] && [ "${LIBGL_ALWAYS_SOFTWARE:-}" != 1 ] && [ -e "$ROOTFS$FREEDRENO_ICD" ]; then
+  envs+=("VK_DRIVER_FILES=$FREEDRENO_ICD" "VK_ICD_FILENAMES=$FREEDRENO_ICD")
+fi
+
+if [ "$WAYLAND" = 1 ]; then
+  envs+=("WAYLAND_DISPLAY=wayland-0")
+  # Chromium 계열 앱은 PRX_CHROMIUM_FLAGS 로 플래그를 받으므로 ozone wayland 를 덧붙인다.
+  for i in "${!envs[@]}"; do
+    case "${envs[$i]}" in PRX_CHROMIUM_FLAGS=*) envs[$i]+=" --ozone-platform=wayland" ;; esac
+  done
+else
+  envs+=(${XAUTH_ENV[@]+"${XAUTH_ENV[@]}"})
+  # Anland KWin 의 Xwayland: 게스트 GPU 버퍼(KGSL dma-buf)를 DRI3 로 넘기면 glamor 가 가져오지 못한다
+  # (kwin 로그 "failed to import KGSL DRI3 dma-buf", 화면 잔상/떨림, wgpu 앱 segfault). DRI3 를 피해 소프트웨어 전송으로 보낸다.
+  # WGPU_BACKEND=vulkan: wgpu 가 GL(EGL, DRM 장치 없음)을 건드리다 죽지 않게 한다 (ArtCraft, 2026-12-10).
+  if [ "$HAVE_WL" = 1 ]; then
+    envs+=("MESA_VK_WSI_DEBUG=sw" "LIBGL_DRI3_DISABLE=1")
+    [ "$GPU" = 1 ] && envs+=("WGPU_BACKEND=vulkan")
+  fi
+  for i in "${!envs[@]}"; do
+    case "${envs[$i]}" in PRX_CHROMIUM_FLAGS=*) envs[$i]+=" --ozone-platform=x11" ;; esac
+  done
+fi
 
 envargs=()
 for e in "${envs[@]}"; do envargs+=(-e "$e"); done
+# X11 모드: 호스트(KDE 메뉴 등)에서 넘어온 WAYLAND_DISPLAY 를 게스트에서 지운다. 남아 있으면 Electron/GTK 가 Wayland 를 시도한다.
+[ "$WAYLAND" = 0 ] && CMD=(env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET "${CMD[@]}")
 
 if [ "$DBUS_OK" = 1 ]; then
   envargs+=(-e "DBUS_SESSION_BUS_ADDRESS=unix:path=$DBUS_SOCK_GUEST")
