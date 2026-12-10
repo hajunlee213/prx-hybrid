@@ -923,6 +923,27 @@ else
 ok "issue3 checks: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
 fi
 
+# shim: /proc/sys/kernel/overflowuid and overflowgid read 65534 when the host denies them (bwrap reads them for its uid map)
+grep -qF '{"/proc/sys/kernel/overflowuid", "65534\n"}' "$HERE/src/shim/procfs.h" && grep -qF '{"/proc/sys/kernel/overflowgid", "65534\n"}' "$HERE/src/shim/procfs.h" \
+  && ok "shim fallback table lists overflowuid and overflowgid" || fail "shim fallback table lists overflowuid and overflowgid"
+OV_GR="${PRX_TEST_GLIBC_ROOTFS:-}"; OV_ARCH="$(uname -m)"
+case "$OV_ARCH" in aarch64) OV_LDN=ld-linux-aarch64.so.1 ;; x86_64) OV_LDN=ld-linux-x86-64.so.2 ;; *) OV_LDN= ;; esac
+if [ -n "$OV_GR" ] && [ -d "$OV_GR" ] && [ -n "$OV_LDN" ] && [ -x "$OV_GR/usr/bin/bash" ] && [ -f "$SHIMSO" ] && [ -x "$HOME/.local/share/prx/lib/ldpatch" ]; then
+OV_GR="$(readlink -f "$OV_GR")"
+OV_LP="$OV_GR/usr/lib/$OV_ARCH-linux-gnu:$OV_GR/lib/$OV_ARCH-linux-gnu"
+OV_LD="$OV_GR/lib/$OV_LDN"; [ -e "$OV_LD" ] || OV_LD="$OV_GR/lib64/$OV_LDN"
+OV_PL="$T/ov-ld.so"
+if [ "$OV_ARCH" = aarch64 ]; then "$HOME/.local/share/prx/lib/ldpatch" "$(readlink -f "$OV_LD")" "$OV_PL" >/dev/null || fail "overflowuid: patch the loader"; else cp -L "$OV_LD" "$OV_PL"; fi
+# the guest's bash builtin read(2)s the files through the shim; the host may deny them (Termux/SELinux), the guest must not
+ov_out="$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  "PRX_ROOTFS=$OV_GR" "PRX_SHIM=$SHIMSO" "LD_PRELOAD=$SHIMSO" "PRX_LIBPATH=$OV_LP" \
+  "PRX_LOADER=$OV_PL" PRX_SECCOMP=1 GLIBC_TUNABLES=glibc.pthread.rseq=0 \
+  "$OV_PL" --library-path "$OV_LP" "$OV_GR/usr/bin/bash" -c 'read -r u < /proc/sys/kernel/overflowuid && read -r g < /proc/sys/kernel/overflowgid && echo "uid=$u gid=$g"' 2>&1 || true)"
+if [ "$ov_out" = "uid=65534 gid=65534" ]; then ok "shim: guest reads overflowuid and overflowgid as 65534"; else echo "$ov_out" >&2; fail "shim: guest reads overflowuid and overflowgid as 65534"; fi
+else
+ok "overflowuid/overflowgid guest check: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
+fi
+
 "$PRX" remove pn >/dev/null 2>&1 || true
 "$PRX" remove pq >/dev/null 2>&1 || true
 

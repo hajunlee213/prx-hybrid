@@ -203,6 +203,9 @@ static int proc_fallback_open(const char*p, int fl) {
         const char*path, *txt;
     } t[] = {
         {"/proc/sys/kernel/cap_last_cap", "40\n"},
+        /* overflow uid/gid (nobody): bwrap (and libglycin-2's sandbox probe) reads these to write its uid/gid map */
+        {"/proc/sys/kernel/overflowuid", "65534\n"},
+        {"/proc/sys/kernel/overflowgid", "65534\n"},
         {"/proc/sys/fs/inotify/max_user_watches", "8192\n"},
         {"/proc/sys/fs/inotify/max_user_instances", "128\n"},
         {"/proc/sys/fs/inotify/max_queued_events", "16384\n"},
