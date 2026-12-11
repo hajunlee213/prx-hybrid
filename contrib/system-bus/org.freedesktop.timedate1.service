@@ -1,0 +1,7 @@
+# prx: lightweight org.freedesktop.timedate1 (no systemd in the guest). Installed to
+# /usr/local/share/dbus-1/system-services/, which the helper and the bus search before /usr/share, so it
+# overrides the stock file there (Exec=/bin/false, SystemdService=...). See contrib/system-bus/README.md.
+[D-BUS Service]
+Name=org.freedesktop.timedate1
+Exec=/usr/local/libexec/prx-timedate1
+User=root

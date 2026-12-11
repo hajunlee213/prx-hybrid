@@ -4,6 +4,10 @@
 # shim's emulated sudo, and execs the service. Exec'ing as that user makes the uid the service claims on
 # the bus match the uid the bus reads back (the prx shim maps SO_PEERCRED to the peer's exec-time prx ids).
 # polkitd switches its uid by itself after start, which the bus would not see, so it starts as polkitd.
+# /etc/sudoers has env_reset, which drops DBUS_STARTER_* that the bus sets for the helper. They are read
+# before sudo and passed on through `env`, so the service gets the same environment as with the stock helper.
+# DBUS_SYSTEM_BUS_ADDRESS is set to the same bus, so libdbus/Qt clients in the service stay on the bus that
+# started it (the default is the same socket, so nothing changes for the real system bus).
 # Exit codes follow dbus activation-exit-codes.h (5 no service, 7 bad file, 8 exec failed, 9 bad args).
 # Installed by /etc/dbus-1/system-local.conf (<servicehelper>). Remove both files to undo.
 name=$1
@@ -20,13 +24,21 @@ done
 exe=$(sed -n 's/^Exec=//p' "$f" | head -n 1)
 user=$(sed -n 's/^User=//p' "$f" | head -n 1)
 [ -n "$exe" ] || exit 7
+# Ubuntu 26.04 and Debian 13 ship polkitd in /usr/lib/polkit-1; /usr/libexec paths are accepted too.
 case $exe in
-  /usr/lib/polkit-1/polkitd|/usr/lib/polkit-1/polkitd\ *) user=polkitd ;;
+  /usr/lib/polkit-1/polkitd|/usr/lib/polkit-1/polkitd\ *|/usr/libexec/polkitd|/usr/libexec/polkitd\ *|\
+  /usr/libexec/polkit-1/polkitd|/usr/libexec/polkit-1/polkitd\ *) user=polkitd ;;
 esac
 [ -n "$user" ] || user=root
+bus_type=${DBUS_STARTER_BUS_TYPE:-system}
+bus_addr=${DBUS_STARTER_ADDRESS:-unix:path=/run/dbus/system_bus_socket}
 # The Exec= line is split into words on purpose (.service files have no quoting rules here).
 # shellcheck disable=SC2086
-if [ "$(id -un)" = "$user" ]; then exec $exe; fi
+if [ "$(id -un)" = "$user" ]; then
+  exec /usr/bin/env DBUS_STARTER_BUS_TYPE="$bus_type" DBUS_STARTER_ADDRESS="$bus_addr" \
+    DBUS_SYSTEM_BUS_ADDRESS="$bus_addr" $exe
+fi
 # shellcheck disable=SC2086
-exec sudo -n -u "$user" -- $exe
+exec sudo -n -u "$user" -- /usr/bin/env DBUS_STARTER_BUS_TYPE="$bus_type" \
+  DBUS_STARTER_ADDRESS="$bus_addr" DBUS_SYSTEM_BUS_ADDRESS="$bus_addr" $exe
 exit 8

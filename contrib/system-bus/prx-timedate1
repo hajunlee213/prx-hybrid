@@ -1,0 +1,474 @@
+#!/usr/bin/python3
+# prx: minimal org.freedesktop.timedate1 for a prx guest without systemd (issue #6). Standard library only:
+# it speaks the D-Bus wire protocol itself, so no python3-dbus / python3-gi is needed in the guest.
+#
+# Read-only: Timezone, LocalRTC, CanNTP, NTP, NTPSynchronized, TimeUSec, RTCTimeUSec. The Set* methods and
+# Properties.Set answer AccessDenied, because the host Android side owns the clock and timezone.
+# ListTimezones reads /usr/share/zoneinfo/zone.tab. Started by the system bus through
+# /usr/local/share/dbus-1/system-services/org.freedesktop.timedate1.service (User=root, via prx-dbus-helper).
+# It exits after IDLE_SECS without method calls; the bus starts it again on the next call.
+# Stdlib only. Install: /usr/local/libexec/prx-timedate1 (mode 755). See contrib/system-bus/README.md.
+import binascii
+import os
+import select
+import socket
+import struct
+import sys
+import time
+
+BUS_NAME = "org.freedesktop.timedate1"
+IFACE = "org.freedesktop.timedate1"
+OBJ = "/org/freedesktop/timedate1"
+DBUS = "org.freedesktop.DBus"
+DBUS_OBJ = "/org/freedesktop/DBus"
+IDLE_SECS = 60
+DENIED = "Managed by host Android / puland"
+ERR_DENIED = "org.freedesktop.DBus.Error.AccessDenied"
+
+INTROSPECT_XML = """<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="org.freedesktop.timedate1">
+    <method name="SetTime">
+      <arg name="usec_utc" type="x" direction="in"/>
+      <arg name="relative" type="b" direction="in"/>
+      <arg name="interactive" type="b" direction="in"/>
+    </method>
+    <method name="SetTimezone">
+      <arg name="timezone" type="s" direction="in"/>
+      <arg name="interactive" type="b" direction="in"/>
+    </method>
+    <method name="SetLocalRTC">
+      <arg name="local_rtc" type="b" direction="in"/>
+      <arg name="fix_system" type="b" direction="in"/>
+      <arg name="interactive" type="b" direction="in"/>
+    </method>
+    <method name="SetNTP">
+      <arg name="use_ntp" type="b" direction="in"/>
+      <arg name="interactive" type="b" direction="in"/>
+    </method>
+    <method name="ListTimezones">
+      <arg name="timezones" type="as" direction="out"/>
+    </method>
+    <property name="Timezone" type="s" access="read"/>
+    <property name="LocalRTC" type="b" access="read"/>
+    <property name="CanNTP" type="b" access="read"/>
+    <property name="NTP" type="b" access="read"/>
+    <property name="NTPSynchronized" type="b" access="read"/>
+    <property name="TimeUSec" type="t" access="read"/>
+    <property name="RTCTimeUSec" type="t" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect">
+      <arg name="xml_data" type="s" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get">
+      <arg name="interface_name" type="s" direction="in"/>
+      <arg name="property_name" type="s" direction="in"/>
+      <arg name="value" type="v" direction="out"/>
+    </method>
+    <method name="GetAll">
+      <arg name="interface_name" type="s" direction="in"/>
+      <arg name="properties" type="a{sv}" direction="out"/>
+    </method>
+    <method name="Set">
+      <arg name="interface_name" type="s" direction="in"/>
+      <arg name="property_name" type="s" direction="in"/>
+      <arg name="value" type="v" direction="in"/>
+    </method>
+  </interface>
+</node>
+"""
+
+# ---- D-Bus wire format (little endian on send; both endiannesses accepted on receive) ----
+ALIGN = {"y": 1, "b": 4, "n": 2, "q": 2, "i": 4, "u": 4, "x": 8, "t": 8, "d": 8,
+         "s": 4, "o": 4, "g": 1, "a": 4, "v": 1, "(": 8, "{": 8}
+FMT = {"y": "B", "n": "h", "q": "H", "i": "i", "u": "I", "x": "q", "t": "Q", "d": "d"}
+
+
+def type_end(sig, i):
+    """Index just past the complete type that starts at sig[i]."""
+    c = sig[i]
+    if c == "a":
+        return type_end(sig, i + 1)
+    if c in "({":
+        depth = 0
+        j = i
+        while True:
+            if sig[j] in "({":
+                depth += 1
+            elif sig[j] in ")}":
+                depth -= 1
+            j += 1
+            if depth == 0:
+                return j
+    return i + 1
+
+
+def split_sig(sig):
+    out = []
+    i = 0
+    while i < len(sig):
+        j = type_end(sig, i)
+        out.append(sig[i:j])
+        i = j
+    return out
+
+
+def pad(buf, n):
+    r = (-len(buf)) % n
+    if r:
+        buf.extend(b"\0" * r)
+
+
+def enc(buf, e, sig, val):
+    c = sig[0]
+    pad(buf, ALIGN[c])
+    if c == "b":
+        buf += struct.pack(e + "I", 1 if val else 0)
+    elif c in FMT:
+        buf += struct.pack(e + FMT[c], val)
+    elif c in "so":
+        raw = val.encode("utf-8")
+        buf += struct.pack(e + "I", len(raw)) + raw + b"\0"
+    elif c == "g":
+        raw = val.encode("ascii")
+        buf += struct.pack("B", len(raw)) + raw + b"\0"
+    elif c == "v":
+        vsig, vval = val
+        enc(buf, e, "g", vsig)
+        enc(buf, e, vsig, vval)
+    elif c == "a":
+        elem = sig[1:type_end(sig, 1)]
+        lenpos = len(buf)
+        buf += b"\0\0\0\0"
+        pad(buf, ALIGN[elem[0]])
+        start = len(buf)
+        for item in val:
+            enc(buf, e, elem, item)
+        struct.pack_into(e + "I", buf, lenpos, len(buf) - start)
+    elif c == "(":
+        for sub, item in zip(split_sig(sig[1:-1]), val):
+            enc(buf, e, sub, item)
+    elif c == "{":
+        enc(buf, e, sig[1], val[0])
+        enc(buf, e, sig[2], val[1])
+    else:
+        raise ValueError("unsupported D-Bus type: " + sig)
+
+
+def dec(data, e, pos, sig):
+    c = sig[0]
+    pos += (-pos) % ALIGN[c]
+    if c == "b":
+        return struct.unpack_from(e + "I", data, pos)[0] != 0, pos + 4
+    if c in FMT:
+        return struct.unpack_from(e + FMT[c], data, pos)[0], pos + struct.calcsize(e + FMT[c])
+    if c in "so":
+        n = struct.unpack_from(e + "I", data, pos)[0]
+        return bytes(data[pos + 4:pos + 4 + n]).decode("utf-8"), pos + 4 + n + 1
+    if c == "g":
+        n = data[pos]
+        return bytes(data[pos + 1:pos + 1 + n]).decode("ascii"), pos + 1 + n + 1
+    if c == "v":
+        vsig, pos = dec(data, e, pos, "g")
+        val, pos = dec(data, e, pos, vsig)
+        return (vsig, val), pos
+    if c == "a":
+        n = struct.unpack_from(e + "I", data, pos)[0]
+        pos += 4
+        elem = sig[1:type_end(sig, 1)]
+        pos += (-pos) % ALIGN[elem[0]]
+        end = pos + n
+        items = []
+        while pos < end:
+            item, pos = dec(data, e, pos, elem)
+            items.append(item)
+        return items, end
+    if c == "(":
+        vals = []
+        for sub in split_sig(sig[1:-1]):
+            v, pos = dec(data, e, pos, sub)
+            vals.append(v)
+        return tuple(vals), pos
+    if c == "{":
+        k, pos = dec(data, e, pos, sig[1])
+        v, pos = dec(data, e, pos, sig[2])
+        return (k, v), pos
+    raise ValueError("unsupported D-Bus type: " + sig)
+
+
+def build(mtype, serial, fields, body_sig="", body=()):
+    """fields: list of (code, variant_sig, value). Returns the full message bytes."""
+    body_buf = bytearray()
+    for s, v in zip(split_sig(body_sig), body):
+        enc(body_buf, "<", s, v)
+    fields = list(fields)
+    if body_sig:
+        fields.append((8, "g", body_sig))
+    flags = 0 if mtype == 1 else 1  # NO_REPLY_EXPECTED on replies
+    hdr = bytearray(struct.pack("<BBBBII", 0x6C, mtype, flags, 1, len(body_buf), serial))
+    enc(hdr, "<", "a(yv)", [(code, (vsig, val)) for code, vsig, val in fields])
+    pad(hdr, 8)
+    return bytes(hdr + body_buf)
+
+
+def parse_one(buf):
+    """Parse one message from the front of buf. Returns (msg, bytes_used) or (None, 0)."""
+    if len(buf) < 16:
+        return None, 0
+    e = "<" if buf[0] == 0x6C else ">"
+    body_len, serial, hlen = struct.unpack_from(e + "III", buf, 4)
+    body_start = 16 + hlen
+    body_start += (-body_start) % 8
+    total = body_start + body_len
+    if len(buf) < total:
+        return None, 0
+    data = bytes(buf[:total])
+    header, _ = dec(data, e, 12, "a(yv)")
+    fields = {code: v[1] for code, v in header}
+    args = []
+    pos = body_start
+    for s in split_sig(fields.get(8, "")):
+        v, pos = dec(data, e, pos, s)
+        args.append(v)
+    msg = {"type": buf[1], "flags": buf[2], "serial": serial, "fields": fields, "args": args}
+    return msg, total
+
+
+class Bus:
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(10)
+        self.sock.connect(path)
+        uid_hex = binascii.hexlify(str(os.geteuid()).encode("ascii"))
+        self.sock.sendall(b"\0AUTH EXTERNAL " + uid_hex + b"\r\n")
+        line = self._readline()
+        if not line.startswith(b"OK"):
+            raise RuntimeError("D-Bus auth failed: " + repr(line))
+        self.sock.sendall(b"BEGIN\r\n")
+        self.sock.settimeout(None)
+        self.buf = bytearray()
+        self.queue = []  # method calls that arrived while call() waited for a reply; served first
+        self.serial = 0
+
+    def _readline(self):
+        out = bytearray()
+        while not out.endswith(b"\r\n"):
+            c = self.sock.recv(1)
+            if not c:
+                raise EOFError("bus closed during auth")
+            out += c
+        return bytes(out[:-2])
+
+    def next_serial(self):
+        self.serial += 1
+        return self.serial
+
+    def read_messages(self, timeout):
+        out, self.queue = self.queue, []
+        if out:
+            timeout = 0
+        r, _, _ = select.select([self.sock], [], [], timeout)
+        if r:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError("bus closed")
+            self.buf += chunk
+        while True:
+            msg, used = parse_one(self.buf)
+            if msg is None:
+                break
+            del self.buf[:used]
+            out.append(msg)
+        return out
+
+    def call(self, dest, path, iface, member, sig="", body=(), timeout=15.0):
+        serial = self.next_serial()
+        fields = [(1, "o", path), (2, "s", iface), (3, "s", member), (6, "s", dest)]
+        self.sock.sendall(build(1, serial, fields, sig, body))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            msgs = self.read_messages(1.0)
+            for i, m in enumerate(msgs):
+                if m["type"] in (2, 3) and m["fields"].get(5) == serial:
+                    # the bus can send a queued method call in the same read as the reply (activation)
+                    self.queue.extend(x for x in msgs[i + 1:] if x["type"] == 1)
+                    return m
+                if m["type"] == 1:
+                    self.queue.append(m)
+        raise TimeoutError("no reply to %s.%s" % (iface, member))
+
+
+def reply(bus, req_serial, dest, sig="", body=()):
+    fields = [(5, "u", req_serial), (6, "s", dest)]
+    return build(2, bus.next_serial(), fields, sig, body)
+
+
+def error(bus, name, req_serial, dest, text):
+    fields = [(4, "s", name), (5, "u", req_serial), (6, "s", dest)]
+    return build(3, bus.next_serial(), fields, "s", [text])
+
+
+# ---- timedate1 state (read from the guest) ----
+def timezone():
+    try:
+        with open("/etc/timezone", encoding="utf-8") as f:
+            tz = f.read().strip()
+        if tz:
+            return tz
+    except OSError:
+        pass
+    try:
+        target = os.readlink("/etc/localtime")
+    except OSError:
+        target = ""
+    if "zoneinfo/" in target:
+        return target.split("zoneinfo/", 1)[1]
+    return "Asia/Seoul"
+
+
+def now_usec():
+    return time.time_ns() // 1000
+
+
+def properties():
+    return {
+        "Timezone": ("s", timezone()),
+        "LocalRTC": ("b", False),
+        "CanNTP": ("b", False),
+        "NTP": ("b", False),
+        "NTPSynchronized": ("b", False),
+        "TimeUSec": ("t", now_usec()),
+        "RTCTimeUSec": ("t", now_usec()),
+    }
+
+
+def list_timezones():
+    for path in ("/usr/share/zoneinfo/zone.tab", "/usr/share/zoneinfo/zone1970.tab"):
+        names = set()
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("#") or not line.strip():
+                        continue
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) >= 3:
+                        names.add(parts[2])
+        except OSError:
+            continue
+        if names:
+            return sorted(names)
+    return [timezone()]
+
+
+def machine_id():
+    try:
+        with open("/etc/machine-id", encoding="ascii") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def dispatch(bus, m):
+    """Return the reply bytes for one method call (None when the caller expects no reply)."""
+    if m["flags"] & 1:
+        return None
+    f = m["fields"]
+    serial = m["serial"]
+    sender = f.get(7, "")
+    iface = f.get(2, "")
+    member = f.get(3, "")
+    path = f.get(1, "")
+    args = m["args"]
+
+    def ok(sig="", vals=()):
+        return reply(bus, serial, sender, sig, vals)
+
+    def fail(name, text):
+        return error(bus, name, serial, sender, text)
+
+    if iface == "org.freedesktop.DBus.Peer":
+        if member == "Ping":
+            return ok()
+        if member == "GetMachineId":
+            return ok("s", [machine_id()])
+        return fail("org.freedesktop.DBus.Error.UnknownMethod", member)
+    if path != OBJ:
+        return fail("org.freedesktop.DBus.Error.UnknownObject", "no object at " + path)
+    if iface == "org.freedesktop.DBus.Introspectable" and member == "Introspect":
+        return ok("s", [INTROSPECT_XML])
+    if iface == "org.freedesktop.DBus.Properties":
+        if member == "Get":
+            if args[0] != IFACE:
+                return fail("org.freedesktop.DBus.Error.UnknownInterface", args[0])
+            props = properties()
+            if args[1] not in props:
+                return fail("org.freedesktop.DBus.Error.UnknownProperty", args[1])
+            return ok("v", [props[args[1]]])
+        if member == "GetAll":
+            props = properties() if args[0] == IFACE else {}
+            return ok("a{sv}", [list(props.items())])
+        if member == "Set":
+            return fail(ERR_DENIED, DENIED)
+    if iface == IFACE:
+        if member in ("SetTime", "SetTimezone", "SetLocalRTC", "SetNTP"):
+            return fail(ERR_DENIED, DENIED)
+        if member == "ListTimezones":
+            return ok("as", [list_timezones()])
+    return fail("org.freedesktop.DBus.Error.UnknownMethod", "%s.%s" % (iface, member))
+
+
+def bus_address():
+    for var in ("DBUS_STARTER_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"):
+        v = os.environ.get(var)
+        if v:
+            return v
+    return "unix:path=/run/dbus/system_bus_socket"
+
+
+def socket_path(addr):
+    for entry in addr.split(";"):
+        if not entry.startswith("unix:"):
+            continue
+        for kv in entry[5:].split(","):
+            k, _, v = kv.partition("=")
+            if k == "path":
+                return v
+            if k == "abstract":
+                return "\0" + v
+    raise ValueError("no unix socket address in " + addr)
+
+
+def main():
+    bus = Bus(socket_path(bus_address()))
+    bus.call(DBUS, DBUS_OBJ, DBUS, "Hello")
+    rep = bus.call(DBUS, DBUS_OBJ, DBUS, "RequestName", "su", [BUS_NAME, 0])
+    if rep["type"] != 2 or not rep["args"] or rep["args"][0] != 1:
+        print("prx-timedate1: cannot own %s: %r" % (BUS_NAME, rep["args"]), file=sys.stderr)
+        return 1
+    last = time.monotonic()
+    while True:
+        for m in bus.read_messages(1.0):
+            if m["type"] != 1:
+                continue
+            last = time.monotonic()
+            try:
+                out = dispatch(bus, m)
+            except Exception as exc:  # keep serving; report the failure to the caller
+                out = error(bus, "org.freedesktop.DBus.Error.Failed", m["serial"],
+                            m["fields"].get(7, ""), "prx-timedate1: %s" % exc)
+            if out:
+                bus.sock.sendall(out)
+        if time.monotonic() - last > IDLE_SECS:
+            return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (EOFError, OSError) as exc:
+        print("prx-timedate1: bus connection ended: %s" % exc, file=sys.stderr)
+        sys.exit(0)
