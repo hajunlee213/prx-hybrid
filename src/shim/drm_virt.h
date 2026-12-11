@@ -533,7 +533,9 @@ EXP int ioctl(int fd, unsigned long req, ...) {
 }
 EXP void*mmap(void*addr, size_t len, int prot, int flags, int fd, long off) {
     void*res;
-    prx_early();
+    /* Do NOT call prx_early() here: early allocators (Chrome PartitionAlloc, jemalloc) call mmap()
+       while holding their allocator lock, and prx_do_init() -> svc_setup() -> malloc() would deadlock.
+       A virtual DRM BO can only exist after open()/ioctl() have already initialized the shim. */
     if (g_virt_drm && vdrm_mmap_hook(addr, len, prot, flags, fd, off, &res)) return res;
     return (void*) ret(sc(N_mmap, (long) addr, (long) len, (long) prot, (long) flags, (long) fd, off));
 }
