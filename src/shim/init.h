@@ -71,9 +71,11 @@ static void prx_do_init(char**envp) {
     g_kill_all = 0;
     g_virt_drm = 0;
     g_virt_drm_drv[0] = 0;
+    g_home_root = 0;
     for (char**e = envp; e && *e; e++) {
         const char*s = *e;
-        if (envmatch(s, "PRX_ROOTFS")) copyval(g_root, PM, s+11);
+        if (envmatch(s, "HOME")) g_home_root = strcmp(s+5, "/root") == 0 || strcmp(s+5, "/root/") == 0;
+        else if (envmatch(s, "PRX_ROOTFS")) copyval(g_root, PM, s+11);
         else if (envmatch(s, "PRX_SHIM")) copyval(g_shim, PM, s+9);
         else if (envmatch(s, "PRX_LOADER")) copyval(g_loader, PM, s+11);
         else if (envmatch(s, "PRX_QEMU")) copyval(g_qemu, PM, s+9);

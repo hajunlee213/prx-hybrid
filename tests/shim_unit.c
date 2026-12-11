@@ -20,7 +20,7 @@ static int peer_test(const char*buf, long n, long step, u32*eu, u32*eg) {
 }
 
 int main(int argc, char**argv) {
-    int bad = 0;
+    long long bad = 0;
     if (argc < 2) return 255;
     memcpy(g_root, argv[1], strlen(argv[1])+1);
     g_rl = strlen(argv[1]);
@@ -247,6 +247,96 @@ int main(int argc, char**argv) {
         }
     }
 
-    printf("%d\n", bad);
+    /* --no-root-id ownership of /root: own_is_root_host and the setuid decision of exec_cred_prepare. g_root is the
+       test rootfs (argv[1]); the HOME tests below keep it, since prx_do_init only overwrites g_root with PRX_ROOTFS. */
+    {
+        /* files are made with raw syscalls: the libc-named creat/chmod/mkdir are the shim's own (path-translating) entry points */
+        char p[PM], q[PM];
+        u32 ru = (u32) sc(N_getuid, 0, 0, 0, 0, 0, 0);
+        int sv_user = g_user, sv_home = g_home_root;
+        u32 sv_ruid = g_ruid;
+        g_user = 1;
+        g_ruid = ru;
+        /* home /root: /root and below belong to the user; /rootx (another name) and system paths stay root */
+        g_home_root = 1;
+        if (own_is_root_host(argv[1]) != 1) bad |= 1LL<<31;
+        {
+            const char*rel[] = {"/root", "/root/proj/.git/config", "/root/.local/share"};
+            for (int i = 0; i < 3; i++) {
+                memcpy(p, argv[1], strlen(argv[1]) + 1);
+                memcpy(p + strlen(p), rel[i], strlen(rel[i]) + 1);
+                if (own_is_root_host(p) != 0) bad |= 1LL<<31;
+            }
+            const char*sys[] = {"/rootx", "/root2/a", "/usr/bin/sudo", "/etc/passwd", "/home/u0_a123/x"};
+            int want[] = {1, 1, 1, 1, 0};
+            for (int i = 0; i < 5; i++) {
+                memcpy(p, argv[1], strlen(argv[1]) + 1);
+                memcpy(p + strlen(p), sys[i], strlen(sys[i]) + 1);
+                if (own_is_root_host(p) != want[i]) bad |= 1LL<<32;
+            }
+        }
+        /* home elsewhere: /root is a system path again (unchanged rule) */
+        g_home_root = 0;
+        {
+            memcpy(p, argv[1], strlen(argv[1]) + 1);
+            memcpy(p + strlen(p), "/root/proj", 11);
+            if (own_is_root_host(p) != 1) bad |= 1LL<<33;
+        }
+        /* HOME read at init: /root and /root/ set the flag, other values and HOMEBREW=/root do not */
+        {
+            char *h_root[] = {"PRX_SECCOMP=0", "HOME=/root", NULL};
+            char *h_root_slash[] = {"PRX_SECCOMP=0", "HOME=/root/", NULL};
+            char *h_user[] = {"PRX_SECCOMP=0", "HOME=/home/u0_a123", NULL};
+            char *h_prefix[] = {"PRX_SECCOMP=0", "HOMEBREW=/root", "HOME=/rootfs", NULL};
+            char *h_none[] = {"PRX_SECCOMP=0", "HOMEBREW=/root", NULL};
+            g_inited = 0; prx_do_init(h_root); if (!g_home_root) bad |= 1LL<<34;
+            g_inited = 0; prx_do_init(h_root_slash); if (!g_home_root) bad |= 1LL<<34;
+            g_inited = 0; prx_do_init(h_user); if (g_home_root) bad |= 1LL<<34;
+            g_inited = 0; prx_do_init(h_prefix); if (g_home_root) bad |= 1LL<<34;
+            g_inited = 0; prx_do_init(h_root); if (!g_home_root) bad |= 1LL<<34;
+            g_inited = 0; prx_do_init(h_none); if (g_home_root) bad |= 1LL<<34;
+        }
+        /* exec_cred_prepare: a user-owned setuid file under /root grants no virtual root when HOME is /root (no
+           escalation through a file the user made there), while a setuid file under /usr keeps rt=1 (sudo).
+           prx_do_init above reset g_user, so it is set again here. */
+        g_user = 1;
+        memcpy(p, argv[1], strlen(argv[1]) + 1);
+        memcpy(p + strlen(p), "/root/prx_unit_suid", 20);
+        memcpy(q, argv[1], strlen(argv[1]) + 1);
+        memcpy(q + strlen(q), "/usr/prx_unit_suid", 19);
+        {
+            char d[PM];
+            memcpy(d, argv[1], strlen(argv[1]) + 1);
+            memcpy(d + strlen(d), "/root", 6);
+            SC3(N_mkdirat, AT_FDCWD, d, 0755);
+            memcpy(d + strlen(argv[1]), "/usr", 5);
+            SC3(N_mkdirat, AT_FDCWD, d, 0755);
+        }
+        long fd1 = SC4(N_openat, AT_FDCWD, p, O_CREAT|O_WRONLY|O_TRUNC, 0755);
+        long fd2 = SC4(N_openat, AT_FDCWD, q, O_CREAT|O_WRONLY|O_TRUNC, 0755);
+        if (fd1 >= 0) sc(N_close, fd1, 0, 0, 0, 0, 0);
+        if (fd2 >= 0) sc(N_close, fd2, 0, 0, 0, 0, 0);
+        if (fd1 < 0 || fd2 < 0 || SC3(N_fchmodat, AT_FDCWD, p, 04755) != 0 || SC3(N_fchmodat, AT_FDCWD, q, 04755) != 0) {
+            bad |= 1LL<<35;
+        } else {
+            g_home_root = 1;
+            g_cr[C_EU] = ru;
+            exec_cred_prepare(p);
+            if (!g_pcr_ok || g_pcr[C_EU] != ru) bad |= 1LL<<35;
+            exec_cred_prepare(q);
+            if (!g_pcr_ok || g_pcr[C_EU] != 0) bad |= 1LL<<35;
+            g_home_root = 0;
+            exec_cred_prepare(p);
+            if (!g_pcr_ok || g_pcr[C_EU] != 0) bad |= 1LL<<35;
+        }
+        SC3(N_unlinkat, AT_FDCWD, p, 0);
+        SC3(N_unlinkat, AT_FDCWD, q, 0);
+        g_user = sv_user; g_home_root = sv_home; g_ruid = sv_ruid;
+        g_cr[C_EU] = 0;
+        g_inited = 0;
+        prx_do_init((char*[]){"PRX_SECCOMP=0", NULL});
+    }
+
+    printf("%lld\n", bad);
     return bad ? 1 : 0;
 }

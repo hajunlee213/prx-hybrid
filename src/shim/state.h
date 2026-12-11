@@ -49,6 +49,9 @@ static int g_trace;
 static u32 g_ruid, g_rgid;
 /* virtual credentials for --no-root-id (host user, setuid/sudo emulation) */
 static int g_user;
+/* 1 when this process's HOME (read at init) is /root: the session keeps its home in /root, so /root is the
+   user's own tree (own_is_root_host) rather than a system path. Other HOME values leave /root as root-owned. */
+static int g_home_root;
 static char g_vuser[64];
 static char g_credbuf[4096];
 #define CR_NA ((u32)-1)

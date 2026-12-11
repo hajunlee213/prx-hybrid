@@ -19,12 +19,14 @@ static int own_under(const char*g, const char*d) {
     return strncmp(g, d, l) == 0 && (g[l] == 0 || g[l] == '/');
 }
 /* user mode: files that physically belong to the host user are shown as root
-   for system paths of the rootfs and as the user for home/tmp/binds. */
+   for system paths of the rootfs and as the user for home/tmp/binds. A session whose HOME is /root
+   (g_home_root) keeps its home in /root, so /root is the user's tree too. */
 static int own_is_root_host(const char*h) {
     if (!h || h[0] != '/' || !hasroot(h)) return 0;
     const char*g = h+g_rl;
     if (!*g) return 1;
     if (!strncmp(g, "/home/", 6) || own_under(g, "/tmp") || own_under(g, "/var/tmp") || own_under(g, "/dev/shm") || own_under(g, "/run/user")) return 0;
+    if (g_home_root && own_under(g, "/root")) return 0;
     return 1;
 }
 static int own_is_root_fd(int fd) {
