@@ -374,9 +374,20 @@ fi
 
 if [ "$WAYLAND" = 1 ]; then
   envs+=("WAYLAND_DISPLAY=wayland-0")
-  # Chromium 계열 앱은 PRX_CHROMIUM_FLAGS 로 플래그를 받으므로 ozone wayland 를 덧붙인다.
+  if [ "$GPU" = 1 ]; then
+    envs+=("PRX_VIRT_DRM=1" "FD_MESA_DEBUG=noubwc,notile")
+  fi
+  # Chromium 계열 앱은 Wayland에서 Vulkan이 미지원이므로 ANGLE GLES + 가상 DRM(PRX_VIRT_DRM=1) + 선형 dmabuf로 GPU 합성한다.
   for i in "${!envs[@]}"; do
-    case "${envs[$i]}" in PRX_CHROMIUM_FLAGS=*) envs[$i]+=" --ozone-platform=wayland" ;; esac
+    case "${envs[$i]}" in
+      PRX_CHROMIUM_FLAGS=*)
+        if [ "$GPU" = 1 ]; then
+          envs[$i]="PRX_CHROMIUM_FLAGS=--test-type --disable-crash-reporter --ignore-gpu-blocklist --use-gl=angle --use-angle=gles --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3"
+        else
+          envs[$i]+=" --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3"
+        fi
+        ;;
+    esac
   done
 else
   envs+=(${XAUTH_ENV[@]+"${XAUTH_ENV[@]}"})
