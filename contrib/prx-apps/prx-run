@@ -47,9 +47,12 @@ fi
 APP_LANG="${PRX_APP_LANG:-ko_KR.UTF-8}"
 APP_LC_ALL="${PRX_APP_LC_ALL:-${PRX_APP_LANG:-ko_KR.UTF-8}}"
 NOGPU="${PRX_NOGPU:-0}"
-# 화면 모드: auto(기본) | x11 | wayland. auto = Anland KWin 세션에서도 X 소켓이 있으면 x11(Xwayland).
-#   x11 이 기본인 이유: 게스트 Wayland 앱은 한글(nimf)이 안 되고, 게스트 Vulkan(wgpu) 앱은 dmabuf 가져오기가 실패한다 (2026-12-10).
+# Display mode: auto (default) | x11 | wayland. auto = native Wayland when the compositor socket
+# ($PFX/tmp/run/wayland-0, tnland/Anland KWin) exists, otherwise X11 (Termux:X11 or Xwayland).
+# Wayland is the default since 2026-12-11: guest GPU compositing uses PRX_VIRT_DRM=1 + ANGLE GLES + linear
+# dmabuf, and Korean input goes through zwp_text_input_v3. X11 stays available via --x11 / PRX_APP_DISPLAY=x11.
 DISPLAY_MODE="${PRX_APP_DISPLAY:-auto}"
+KGSL_DEV="${PRX_KGSL_DEV:-/dev/kgsl-3d0}"   # overridable for tests only
 USE_DBUS=1
 ACTION=run
 DBUS_SOCK_GUEST=/tmp/xdg/prx-run-dbus.sock
@@ -66,8 +69,8 @@ Options:
   --distro NAME     container to use (default: $PRX_APP_DISTRO or ubuntu)
   --nogpu           software rendering (same as PRX_NOGPU=1)
   --no-dbus         do not use the shared session D-Bus
-  --x11             force X11 (Xwayland on Anland KWin); default when an X socket exists
-  --wayland         force native Wayland on Anland KWin (no Korean input via nimf)
+  --x11             force X11 (Xwayland on Anland KWin, Termux:X11)
+  --wayland         force native Wayland (tnland); default whenever the Wayland socket exists
   --dbus-ensure     start the shared D-Bus if needed, then exit 0
   --dbus-status     print shared D-Bus status; exit 0 if running, 1 if stopped
   --dbus-stop       stop the shared D-Bus and remove its socket/pidfile
@@ -239,9 +242,9 @@ done
 [ -d "$PFX/tmp/prx-open" ] && binds+=(-b "$PFX/tmp/prx-open:/tmp/prx-open" -b "$PFX/tmp/prx-open:/tmp/xdg/prx-open")
 
 GPU=0
-if [ "$NOGPU" != 1 ] && [ -e /dev/kgsl-3d0 ]; then GPU=1; fi
+if [ "$NOGPU" != 1 ] && [ -e "$KGSL_DEV" ]; then GPU=1; fi
 if [ "$GPU" = 1 ]; then
-  [ -e /dev/kgsl-3d0 ] && binds+=(-b /dev/kgsl-3d0)
+  binds+=(-b "$KGSL_DEV")
   [ -e /dev/dma_heap ] && binds+=(-b /dev/dma_heap)
 fi
 
@@ -272,8 +275,12 @@ HAVE_WL=0
 case "$DISPLAY_MODE" in
   x11)     WAYLAND=0 ;;
   wayland) WAYLAND=$HAVE_WL; [ "$HAVE_WL" = 1 ] || echo "prx-run: warning: --wayland but no $PFX/tmp/run/wayland-0; using X11" >&2 ;;
-  *)       if [ "$HAVE_X" = 1 ]; then WAYLAND=0; else WAYLAND=$HAVE_WL; fi ;;
+  *)       WAYLAND=$HAVE_WL ;;   # auto: Wayland when the compositor socket exists, X11 otherwise
 esac
+# Mode name for the guest app wrappers (chrome-session, claude-session, antigravity-session read <APP>_OZONE).
+MODE_NAME=x11
+[ "$WAYLAND" = 1 ] && MODE_NAME=wayland
+SESSION_TYPE="$MODE_NAME"
 if [ "$WAYLAND" = 1 ]; then
   ensure_bind_target "$ROOTFS/tmp/xdg/wayland-0"
   binds+=(-b "$PFX/tmp/run/wayland-0:/tmp/xdg/wayland-0")
@@ -328,10 +335,15 @@ envs=(
   "LANG=$APP_LANG"
   "LC_ALL=$APP_LC_ALL"
   "XDG_CURRENT_DESKTOP=XFCE"
-  "XDG_SESSION_TYPE=x11"
+  "XDG_SESSION_TYPE=$SESSION_TYPE"
   "XDG_RUNTIME_DIR=/tmp/xdg"
+  # Guest-only storage: the guest env is clean (prx login runs env -i) and no host HOME/.config is bound.
   "XDG_CONFIG_HOME=/root/.config"
+  "XDG_DATA_HOME=/root/.local/share"
+  "XDG_CACHE_HOME=/root/.cache"
+  "XDG_STATE_HOME=/root/.local/state"
   "XDG_DATA_DIRS=/usr/local/share:/usr/share"
+  "CHROME_OZONE=$MODE_NAME" "CLAUDE_OZONE=$MODE_NAME" "ANTIGRAVITY_OZONE=$MODE_NAME"
   "NO_AT_BRIDGE=1"
   "PULSE_SERVER=$pulse_server"
   # 공통: prx 게스트에는 /dev/fuse(AppImage FUSE 마운트)와 userns/setuid 샌드박스가 없다.
@@ -375,7 +387,8 @@ fi
 if [ "$WAYLAND" = 1 ]; then
   envs+=("WAYLAND_DISPLAY=wayland-0")
   if [ "$GPU" = 1 ]; then
-    envs+=("PRX_VIRT_DRM=1" "FD_MESA_DEBUG=noubwc,notile")
+    # Virtual DRM render node + linear dmabuf, Turnip on KGSL (no UBWC/tiling), as used by the guest wrappers.
+    envs+=("PRX_VIRT_DRM=1" "FD_MESA_DEBUG=noubwc,notile" "MESA_LOADER_DRIVER_OVERRIDE=kgsl" "TURNIP_KMD=kgsl" "FD_FORCE_KGSL=1")
   fi
   # Chromium 계열 앱은 Wayland에서 Vulkan이 미지원이므로 ANGLE GLES + 가상 DRM(PRX_VIRT_DRM=1) + 선형 dmabuf로 GPU 합성한다.
   for i in "${!envs[@]}"; do

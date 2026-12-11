@@ -35,7 +35,7 @@ export PRX_BIN="$TMP/stub/prx"                # stub: logs its arguments and exi
 export PYTHONPYCACHEPREFIX="$TMP/pycache"     # keep bytecode out of the repository
 export PYTHONIOENCODING=utf-8
 export LANG=C LC_ALL=C LC_MESSAGES=C          # default names; the CJK check sets its own locale
-unset PRX_ROOTFS PRX_SESSION PRX_APP_DISTRO PRX_APP_LANG PRX_APP_LC_ALL PRX_NOGPU
+unset PRX_ROOTFS PRX_SESSION PRX_APP_DISTRO PRX_APP_LANG PRX_APP_LC_ALL PRX_NOGPU PRX_APP_DISPLAY PRX_KGSL_DEV
 mkdir -p "$HOME/.config" "$XDG_DATA_HOME" "$PRX_HOME" "$PREFIX" "$TMP/stub" "$TMP/manual"
 
 PRX_CALLS="$TMP/prx-calls.log"
@@ -250,8 +250,9 @@ check "sync keeps the CLI shortcut" test -x "$LBIN/claude-prx"
 echo "== prx-run"
 rm -f "$PRX_CALLS"
 "$CLI" --foo bar >/dev/null 2>&1
+# No Wayland socket exists in the fixture PREFIX, so prx-run is in X11 mode and clears WAYLAND_DISPLAY in the guest.
 check "CLI shortcut invokes prx-run and passes the app and args" bash -c \
-  "grep -qF -- '-- /usr/bin/claude --foo bar' '$PRX_CALLS' 2>/dev/null"
+  "grep -qF -- '-- env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET /usr/bin/claude --foo bar' '$PRX_CALLS' 2>/dev/null"
 
 "$PA" run override-test --nogpu -- extra-arg >"$TMP/run.out" 2>&1 || bad "prx-apps run exits 0"
 waited=0
@@ -265,6 +266,67 @@ check "prx-run refuses inside a container" bash -c \
 check "prx-run --help exits 0" "$LBIN/prx-run" --help
 check "prx-run --dbus-status reports stopped (exit 1)" bash -c "! '$LBIN/prx-run' --dbus-status >/dev/null 2>&1"
 check "prx-run --dbus-stop exits 0 when nothing is running" "$LBIN/prx-run" --dbus-stop
+
+# ---- prx-run: display mode and guest-only environment --------------------------
+# Each run goes against the stub prx with --no-dbus; the stub's call line is copied to OUT.
+echo "== prx-run display modes / guest env"
+RUN="$LBIN/prx-run"
+WL_SOCK="$PREFIX/tmp/run/wayland-0"
+FAKE_KGSL="$TMP/fake-kgsl"; : > "$FAKE_KGSL"   # stands in for /dev/kgsl-3d0 so GPU mode is deterministic
+run_prx() {  # run_prx OUT [prx-run options...]
+  local out="$1"; shift
+  rm -f "$PRX_CALLS"
+  PRX_KGSL_DEV="$FAKE_KGSL" "$RUN" --no-dbus "$@" -- /usr/bin/app >/dev/null 2>"$out.err" || true
+  if [ -f "$PRX_CALLS" ]; then cp "$PRX_CALLS" "$out"; else : > "$out"; fi
+}
+
+# No compositor socket yet: auto and explicit --wayland must both end up on X11.
+run_prx "$TMP/m-nosock.log"
+check "no Wayland socket: auto falls back to X11" has "$TMP/m-nosock.log" "env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET /usr/bin/app"
+check "no Wayland socket: CHROME_OZONE=x11" has "$TMP/m-nosock.log" "-e CHROME_OZONE=x11"
+run_prx "$TMP/m-w-nosock.log" --wayland
+check "no Wayland socket: --wayland warns and uses X11" has "$TMP/m-w-nosock.log.err" "warning: --wayland but no"
+check "no Wayland socket: --wayland still runs X11" has "$TMP/m-w-nosock.log" "env -u WAYLAND_DISPLAY"
+
+# Compositor socket present (tnland): Wayland is the default.
+mkdir -p "$PREFIX/tmp/run"
+if python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$WL_SOCK" && [ -S "$WL_SOCK" ]; then
+  ok "fixture: Wayland socket created"
+else
+  bad "fixture: Wayland socket created"
+fi
+run_prx "$TMP/m-wl.log"
+check "Wayland socket: auto defaults to Wayland" has "$TMP/m-wl.log" "-e WAYLAND_DISPLAY=wayland-0"
+check "Wayland socket: XDG_SESSION_TYPE=wayland" has "$TMP/m-wl.log" "-e XDG_SESSION_TYPE=wayland"
+check "Wayland socket: socket bound at guest /tmp/xdg/wayland-0" has "$TMP/m-wl.log" "-b $WL_SOCK:/tmp/xdg/wayland-0"
+check "Wayland socket: WAYLAND_DISPLAY is not cleared" hasnt "$TMP/m-wl.log" "env -u WAYLAND_DISPLAY"
+check "Wayland socket: CHROME/CLAUDE/ANTIGRAVITY_OZONE=wayland" bash -c \
+  "grep -qF -- '-e CHROME_OZONE=wayland' '$TMP/m-wl.log' && grep -qF -- '-e CLAUDE_OZONE=wayland' '$TMP/m-wl.log' && grep -qF -- '-e ANTIGRAVITY_OZONE=wayland' '$TMP/m-wl.log'"
+check "Wayland GPU: PRX_VIRT_DRM=1 and FD_MESA_DEBUG=noubwc,notile" bash -c \
+  "grep -qF -- '-e PRX_VIRT_DRM=1' '$TMP/m-wl.log' && grep -qF -- '-e FD_MESA_DEBUG=noubwc,notile' '$TMP/m-wl.log'"
+check "Wayland GPU: kgsl Turnip env" bash -c \
+  "grep -qF -- '-e MESA_LOADER_DRIVER_OVERRIDE=kgsl' '$TMP/m-wl.log' && grep -qF -- '-e TURNIP_KMD=kgsl' '$TMP/m-wl.log' && grep -qF -- '-e FD_FORCE_KGSL=1' '$TMP/m-wl.log'"
+check "Wayland GPU: KGSL node bound into the guest" has "$TMP/m-wl.log" "-b $FAKE_KGSL"
+check "Wayland GPU: ANGLE GLES + zwp_text_input_v3 chromium flags" has "$TMP/m-wl.log" \
+  "-e PRX_CHROMIUM_FLAGS=--test-type --disable-crash-reporter --ignore-gpu-blocklist --use-gl=angle --use-angle=gles --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3"
+check "Wayland GPU: no X11-only WSI workaround" hasnt "$TMP/m-wl.log" "MESA_VK_WSI_DEBUG=sw"
+check "guest HOME=/root and XDG dirs are guest-internal" bash -c \
+  "grep -qF -- '-e HOME=/root' '$TMP/m-wl.log' && grep -qF -- '-e XDG_CONFIG_HOME=/root/.config' '$TMP/m-wl.log' && grep -qF -- '-e XDG_DATA_HOME=/root/.local/share' '$TMP/m-wl.log' && grep -qF -- '-e XDG_CACHE_HOME=/root/.cache' '$TMP/m-wl.log' && grep -qF -- '-w /root' '$TMP/m-wl.log'"
+check "no host HOME path reaches the guest" hasnt "$TMP/m-wl.log" "$HOME"
+
+run_prx "$TMP/m-wl-nogpu.log" --nogpu
+check "Wayland --nogpu: no KGSL bind and software GL" bash -c \
+  "! grep -qF -- '-b $FAKE_KGSL' '$TMP/m-wl-nogpu.log' && grep -qF -- '-e LIBGL_ALWAYS_SOFTWARE=1' '$TMP/m-wl-nogpu.log'"
+check "Wayland --nogpu still uses Wayland" has "$TMP/m-wl-nogpu.log" "-e WAYLAND_DISPLAY=wayland-0"
+
+run_prx "$TMP/m-x11.log" --x11
+check "--x11 overrides the Wayland default" has "$TMP/m-x11.log" "env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET /usr/bin/app"
+check "--x11: CHROME_OZONE=x11 and XDG_SESSION_TYPE=x11" bash -c \
+  "grep -qF -- '-e CHROME_OZONE=x11' '$TMP/m-x11.log' && grep -qF -- '-e XDG_SESSION_TYPE=x11' '$TMP/m-x11.log'"
+check "--x11: wayland socket not bound" hasnt "$TMP/m-x11.log" "-b $WL_SOCK:/tmp/xdg/wayland-0"
+
+run_prx "$TMP/m-w.log" --wayland
+check "--wayland with a socket selects Wayland" has "$TMP/m-w.log" "-e WAYLAND_DISPLAY=wayland-0"
 
 check "prx-apps with no tty prints a hint and exits 2" bash -c \
   "'$PA' </dev/null >/dev/null 2>&1; test \$? -eq 2"
