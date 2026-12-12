@@ -41,6 +41,7 @@ static void copyval(char*dst, size_t cap, const char*src) {
 static int g_svc_dbg;
 static void svc_setup(void);
 static void prx_early(void);
+static void kg_init(void);     /* kill_guard.h: resolves the libc entry points the kill hooks call */
 /* PRX_VIRT_DRM_DRIVER: the driver name the guest's DRM_IOCTL_VERSION reports, [a-z0-9_] and 1 to 31 bytes */
 static int vdrm_name_ok(const char*s) {
     size_t n = strlen(s);
@@ -92,7 +93,7 @@ static void prx_do_init(char**envp) {
         else if (envmatch(s, "PRX_NO_ARGV0")) g_noargv0 = (s[13] == '1');
         else if (envmatch(s, "PRX_SECCOMP")) g_seccomp = (s[12] != '0');
         else if (envmatch(s, "PRX_TRACE")) g_trace = (s[10] == '1');
-        else if (envmatch(s, "PRX_FAKEROOT")) g_fake = (s[13] == '1');
+        else if (envmatch(s, "PRX_FAKEROOT")) g_fake = (s[13] == '1' && s[14] == 0);
         else if (envmatch(s, "PRX_VUSER")) copyval(g_vuser, sizeof g_vuser, s+10);
         else if (envmatch(s, "PRX_CRED")) copyval(g_credbuf, sizeof g_credbuf, s+9);
         else if (envmatch(s, "PRX_PROOT")) {
@@ -150,6 +151,8 @@ static void prx_do_init(char**envp) {
     g_rgid = (u32) sc(N_getgid, 0, 0, 0, 0, 0, 0);
     g_user = (!g_fake && g_vuser[0] && g_rl) ? 1 : 0;
     if (g_user) cred_init();
+    /* before any signal can reach a hook: the kill hooks then never call dlsym (not async-signal-safe) */
+    kg_init();
     svc_setup();
 }
 /* proot --prx-escape trampoline. The escape exec runs the loader on this ELF as

@@ -45,7 +45,8 @@ static long do_readlink(int dfd, const char*p, char*buf, size_t sz) {
             r = 1;
         } else {
             memmove(buf, buf+g_rl, nl);
-            if (nl < sz) buf[nl] = 0;
+            /* nl = r - g_rl <= sz - 1 < sz: r <= sz (readlinkat fills at most sz bytes) and g_rl >= 1 here */
+            buf[nl] = 0;
             r = (long) nl;
         }
     }

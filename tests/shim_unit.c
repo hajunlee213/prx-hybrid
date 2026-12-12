@@ -19,6 +19,13 @@ static int peer_test(const char*buf, long n, long step, u32*eu, u32*eg) {
     return peer_result(&st);
 }
 
+/* how many entries of env equal s exactly */
+static int count_eq(char**env, const char*s) {
+    int c = 0;
+    for (int i = 0; env && env[i]; i++) if (strcmp(env[i], s) == 0) c++;
+    return c;
+}
+
 int main(int argc, char**argv) {
     long long bad = 0;
     if (argc < 2) return 255;
@@ -224,9 +231,21 @@ int main(int argc, char**argv) {
             if (peer_test(lng, 20021 + 57, s, &eu, &eg) != PEER_CRED || eu != 1000) bad |= 536870912;
         }
         if (peer_ids(0, &eu, &eg) != PEER_HOST || peer_ids(0x7ffffff0u, &eu, &eg) != PEER_UNKNOWN) bad |= 536870912;
+        /* PRX_FAKEROOT=10 is not fake root: only the exact value 1 is (the shim writes 0 or 1) */
+        {
+            const char f10[] = "PATH=/bin\0PRX_FAKEROOT=10\0";
+            const char f1[] = "PATH=/bin\0PRX_FAKEROOT=1\0";
+            for (int k = 0; k < 3; k++) {
+                if (peer_test(f10, sizeof f10 - 1, steps[k], &eu, &eg) != PEER_HOST) bad |= 1LL<<38;
+                if (peer_test(f1, sizeof f1 - 1, steps[k], &eu, &eg) != PEER_FAKE) bad |= 1LL<<38;
+            }
+        }
+        if (peer_ids(0, &eu, &eg) != PEER_HOST || peer_ids(0x7ffffff0u, &eu, &eg) != PEER_UNKNOWN) bad |= 536870912;
         if (!getenv("PRX_FAKEROOT")) {
             extern int getpid(void);
             if (peer_ids((u32) getpid(), &eu, &eg) != PEER_HOST) bad |= 536870912;
+        } else {
+            printf("SKIP: peer_ids(getpid) host-peer check (PRX_FAKEROOT is set in the environment)\n");
         }
     }
     /* getsockopt SO_PEERCRED on a fake-root server: a host peer (this process, no marker) keeps its kernel ids, not 0 */
@@ -238,7 +257,11 @@ int main(int argc, char**argv) {
         u32 ru = (u32) sc(N_getuid, 0, 0, 0, 0, 0, 0), rg = (u32) sc(N_getgid, 0, 0, 0, 0, 0, 0);
         int sv_fake = g_fake, sv_user = g_user;
         u32 sv_ru = g_ruid, sv_rg = g_rgid;
-        if (!getenv("PRX_FAKEROOT") && !getenv("PRX_CRED") && socketpair(1, 1, 0, sp) == 0) {
+        if (getenv("PRX_FAKEROOT") || getenv("PRX_CRED")) {
+            printf("SKIP: SO_PEERCRED host-peer check (PRX_FAKEROOT or PRX_CRED is set in the environment)\n");
+        } else if (socketpair(1, 1, 0, sp) != 0) {
+            printf("SKIP: SO_PEERCRED host-peer check (socketpair failed)\n");
+        } else {
             g_fake = 1; g_user = 0; g_ruid = ru; g_rgid = rg;
             if (getsockopt(sp[0], 1, 17, uc, &l) != 0 || uc[1] != ru || uc[2] != rg) bad |= 1073741824;
             g_fake = sv_fake; g_user = sv_user; g_ruid = sv_ru; g_rgid = sv_rg;
@@ -335,6 +358,62 @@ int main(int argc, char**argv) {
         g_cr[C_EU] = 0;
         g_inited = 0;
         prx_do_init((char*[]){"PRX_SECCOMP=0", NULL});
+    }
+
+    /* PRX_VIRT_DRM, PRX_VIRT_DRM_DRIVER, PRX_ALLOW_KILL_ALL: is_ours() strips them from a copied environment, and mkenv()
+       emits their effective values for a shimmed exec (the environment's value wins, else the shim's global). A native exec
+       gets none of them. The virtual DRM flag is aarch64 only (VDRM_OK), so elsewhere it stays 0 and is not emitted. */
+    {
+        char *on_env[] = {"PRX_ROOTFS=/r", "PRX_SHIM=/s.so", "PRX_VIRT_DRM=1", "PRX_VIRT_DRM_DRIVER=msm", "PRX_ALLOW_KILL_ALL=1", NULL};
+        char *off_env[] = {"PRX_ROOTFS=/r", "PRX_SHIM=/s.so", "PRX_VIRT_DRM=0", "PRX_ALLOW_KILL_ALL=0", NULL};
+        char *empty_env[] = {NULL};
+        struct ar a = {{0}, 0};
+        char **ne;
+        int vd_n = VDRM_OK ? 1 : 0;
+        if (!is_ours("PRX_VIRT_DRM=1") || !is_ours("PRX_VIRT_DRM_DRIVER=msm") || !is_ours("PRX_ALLOW_KILL_ALL=1") ||
+            is_ours("PRX_VIRT_DRMX=1") || is_ours("PRX_ALLOW_KILL_ALLX=1")) bad |= 1LL<<37;
+        /* the shim's globals from on_env: all three are set (the virtual DRM flag only where VDRM_OK) */
+        g_inited = 0;
+        prx_do_init(on_env);
+        if (g_virt_drm != vd_n || !g_kill_all || strcmp(g_virt_drm_drv, "msm") != 0) bad |= 1LL<<37;
+        /* empty caller environment: the globals are emitted, each once */
+        ne = mkenv(&a, empty_env, 0, "/bin/sh");
+        if (count_eq(ne, "PRX_ALLOW_KILL_ALL=1") != 1 || count_eq(ne, "PRX_VIRT_DRM=1") != vd_n ||
+            count_eq(ne, "PRX_VIRT_DRM_DRIVER=msm") != vd_n) bad |= 1LL<<37;
+        afree(&a);
+        /* the caller's own values win (is_ours strips its copies, so no duplicate): off_env turns both off, globals on */
+        ne = mkenv(&a, off_env, 0, "/bin/sh");
+        if (count_eq(ne, "PRX_VIRT_DRM=1") || count_eq(ne, "PRX_ALLOW_KILL_ALL=1") ||
+            count_eq(ne, "PRX_VIRT_DRM=0") || count_eq(ne, "PRX_ALLOW_KILL_ALL=0")) bad |= 1LL<<37;
+        afree(&a);
+        /* globals off: nothing is emitted for an empty caller environment */
+        g_inited = 0;
+        prx_do_init(off_env);
+        ne = mkenv(&a, empty_env, 0, "/bin/sh");
+        if (count_eq(ne, "PRX_VIRT_DRM=1") || count_eq(ne, "PRX_ALLOW_KILL_ALL=1")) bad |= 1LL<<37;
+        afree(&a);
+        /* native exec: no shim, so none of the three, even with the globals on */
+        g_inited = 0;
+        prx_do_init(on_env);
+        ne = mkenv(&a, on_env, 1, NULL);
+        for (int i = 0; ne && ne[i]; i++)
+            if (envmatch(ne[i], "PRX_VIRT_DRM") || envmatch(ne[i], "PRX_VIRT_DRM_DRIVER") || envmatch(ne[i], "PRX_ALLOW_KILL_ALL")) bad |= 1LL<<37;
+        afree(&a);
+        g_inited = 0;
+        prx_do_init(empty_env);
+    }
+    /* PRX_VIRT_DRM paths: vdrm_map() refuses a '..' below a fake-tree row (no mapping), and the full translation of such a
+       path stays under the rootfs, never the host /etc/passwd */
+    {
+        char h[PM], hb[PM];
+        const char*hh = NULL;
+        const char dot[] = "/dev/dri/../../../../etc/passwd";
+        memcpy(g_root, argv[1], strlen(argv[1]) + 1);
+        g_rl = strlen(argv[1]);
+        if (vdrm_map(dot, h) != 0) bad |= 1LL<<36;
+        g_virt_drm = VDRM_OK;
+        if (tr(AT_FDCWD, dot, hb, 0, &hh) == 0 && (!hh || strncmp(hh, argv[1], g_rl) != 0)) bad |= 1LL<<36;
+        g_virt_drm = 0;
     }
 
     printf("%lld\n", bad);

@@ -35,6 +35,9 @@
 #define N_kill 129
 #define N_tkill 130
 #define N_tgkill 131
+#define N_rt_sigqueueinfo 138
+#define N_rt_tgsigqueueinfo 240
+#define N_pidfd_send_signal 424
 #define N_sched_setaffinity 122
 #define N_sched_getaffinity 123
 #define N_getppid 173
@@ -90,6 +93,9 @@
 #define N_kill 62
 #define N_tkill 200
 #define N_tgkill 234
+#define N_rt_sigqueueinfo 129
+#define N_rt_tgsigqueueinfo 297
+#define N_pidfd_send_signal 424
 #define N_sched_setaffinity 203
 #define N_sched_getaffinity 204
 #define N_execve 59
@@ -172,6 +178,9 @@
 #define N_kill 37
 #define N_tkill 238
 #define N_tgkill 270
+#define N_rt_sigqueueinfo 178
+#define N_rt_tgsigqueueinfo 335
+#define N_pidfd_send_signal 424
 #define N_getppid 64
 #define N_ioctl 54
 #define N_fcntl 55

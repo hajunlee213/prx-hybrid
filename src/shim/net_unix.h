@@ -206,7 +206,8 @@ static int peer_num(const char**p, const char*end, u32*v) {
 static void peer_entry(struct peer_env*st) {
     const char*p = st->ent;
     long n = st->el<PEER_ENT ? st->el : PEER_ENT;
-    if (st->el>=13 && memcmp(p, "PRX_FAKEROOT=", 13) == 0) st->fake = (st->el>=14 && p[13] == '1');
+    /* exactly "1": PRX_FAKEROOT=10 is not fake root (the shim writes only 0 or 1) */
+    if (st->el>=13 && memcmp(p, "PRX_FAKEROOT=", 13) == 0) st->fake = (st->el == 14 && p[13] == '1');
     else if (st->el>=9 && memcmp(p, "PRX_CRED=", 9) == 0) {
         const char*q = p+9, *end = p+n;
         u32 t[8];
@@ -265,6 +266,7 @@ static int peer_ids(u32 pid, u32*eu, u32*eg) {
     int r = PEER_UNKNOWN;
     for (;;) {
         long got = SC3(N_read, fd, ch, sizeof ch);
+        if (got == -EINTR) continue;
         if (got<0) break;
         if (got == 0) {
             if (st.el) peer_entry(&st);

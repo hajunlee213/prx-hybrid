@@ -58,7 +58,7 @@ static int do_open(int dfd, const char*p, int fl, int mode) {
     }
     int fol = !((fl&O_NOFOLLOW) || ((fl&(O_CREAT|O_EXCL)) == (O_CREAT|O_EXCL)));
     TR1(dfd, p, fol) long r = SC4(N_openat, dfd, h1, fl|O_LARGEFILE_, mode);
-    if (proc_denied(r) && p && p[0] == '/') {
+    if (p && p[0] == '/' && proc_fallback_r(p, r)) {
         int fb = proc_fallback_open(p, fl);
         if (fb >= 0) return fb;
     }

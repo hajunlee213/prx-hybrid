@@ -1203,10 +1203,10 @@ done
 if [ "$LANGV" = C ] && [ -s "$R/usr/lib/locale/locale-archive" ] && grep -aqi 'C\.utf-\?8' "$R/usr/lib/locale/locale-archive" 2>/dev/null; then LANGV=C.UTF-8; fi
 cd "$startdir"
 local tok="$$.$RANDOM$RANDOM" rc=0 pglead=0
-local stat_line stat_rest stat_pgrp
+local stat_line stat_rest stat_pgrp stat_tty=""
 if read -r stat_line < "/proc/$$/stat" 2>/dev/null; then
 stat_rest="${stat_line##*) }"
-read -r _ _ stat_pgrp _ <<< "$stat_rest"
+read -r _ _ stat_pgrp _ stat_tty _ <<< "$stat_rest"
 if [ "$stat_pgrp" = "$$" ]; then pglead=1; fi
 fi
 local -a term_envs=()
@@ -1326,6 +1326,9 @@ if [ -n "${PRX_CHROMIUM_FLAGS+x}" ]; then chromium_envs+=(PRX_CHROMIUM_FLAGS="$P
 local -a virt_envs=()
 if [ -n "${PRX_VIRT_DRM+x}" ]; then virt_envs+=(PRX_VIRT_DRM="$PRX_VIRT_DRM"); fi
 if [ -n "${PRX_VIRT_DRM_DRIVER+x}" ]; then virt_envs+=(PRX_VIRT_DRM_DRIVER="$PRX_VIRT_DRM_DRIVER"); fi
+# PRX_ALLOW_KILL_ALL (src/shim/kill_guard.h) is read from the caller the same way
+local -a kill_envs=()
+if [ -n "${PRX_ALLOW_KILL_ALL+x}" ]; then kill_envs+=(PRX_ALLOW_KILL_ALL="$PRX_ALLOW_KILL_ALL"); fi
 local -a launch=(
 env -i
 HOME="$home_val" USER="$user_val" LOGNAME="$user_val" SHELL="$gshell"
@@ -1339,6 +1342,7 @@ PRX_TRACE="$trace" PRX_LOADER="$PL" PRX_NO_ARGV0="$NOARGV0"
 PRX_SECCOMP="$seccomp" GLIBC_TUNABLES="$tun"
 ${chromium_envs[@]+"${chromium_envs[@]}"}
 ${virt_envs[@]+"${virt_envs[@]}"}
+${kill_envs[@]+"${kill_envs[@]}"}
 ${ldenv[@]+"${ldenv[@]}"}
 ${term_envs[@]+"${term_envs[@]}"}
 ${tz_envs[@]+"${tz_envs[@]}"}
@@ -1348,11 +1352,12 @@ ${svc_envs[@]+"${svc_envs[@]}"}
 ${extra_envs[@]+"${extra_envs[@]}"}
 ${runner[@]+"${runner[@]}"} "$LD" --library-path "$LP" ${argv0opt[@]+"${argv0opt[@]}"} "${prog[@]}"
 )
-# Non-interactive login (no terminal on stdin, stdout or stderr) that is not a process group leader: the guest gets its
-# own session. setsid execs in place here (same pid, same exit status, stdin untouched), so the guest stops sharing the
-# caller's process group, the group kill_guard lets a guest signal. An interactive login keeps its controlling terminal
-# (SIGINT, SIGTSTP, SIGWINCH, /dev/tty). Without setsid the launch is unchanged.
-if [ "$pglead" = 0 ] && ! [ -t 0 ] && ! [ -t 1 ] && ! [ -t 2 ] && command -v setsid >/dev/null 2>&1; then
+# Headless login: no terminal on stdin, stdout or stderr, not a process group leader, and no controlling terminal
+# (tty_nr 0 in /proc/$$/stat, field 7). The guest then gets its own session: setsid execs in place here (same pid, same
+# exit status, stdin untouched), so the guest stops sharing the caller's process group, the group kill_guard lets a guest
+# signal. A login with a controlling terminal keeps it even when its stdio is redirected (SIGINT, SIGTSTP, SIGWINCH,
+# /dev/tty, and Ctrl-C from a foreground terminal script). Without setsid the launch is unchanged.
+if [ "$pglead" = 0 ] && [ "$stat_tty" = 0 ] && ! [ -t 0 ] && ! [ -t 1 ] && ! [ -t 2 ] && command -v setsid >/dev/null 2>&1; then
 launch=(setsid "${launch[@]}")
 fi
 trap : INT

@@ -96,7 +96,7 @@ static void exec_cred_prepare(const char*h) {
 static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_exe) {
     int n = 0;
     while (envp && envp[n]) n++;
-    char**ne = am(a, (size_t)(n+48)*sizeof (char*));
+    char**ne = am(a, (size_t)(n+64)*sizeof (char*));
     if (!ne) return NULL;
     int k = 0;
     const char*user_preload = NULL;
@@ -154,6 +154,18 @@ static char**mkenv(struct ar*a, char*const envp[], int native, const char*cur_ex
         {
             const char*cf = eff_chromium_flags(envp);
             if (cf[0]) ne[k++] = acat(a, "PRX_CHROMIUM_FLAGS=", cf);
+        }
+        /* PRX_VIRT_DRM, PRX_VIRT_DRM_DRIVER and PRX_ALLOW_KILL_ALL: the effective values of this exec. The environment's
+           value wins (is_ours strips it from the copy), else the shim's own. Written only when active. */
+        {
+            const char*vv = env_get(envp, "PRX_VIRT_DRM");
+            if (vv ? vv[0] == '1' : g_virt_drm) {
+                const char*dv = env_get(envp, "PRX_VIRT_DRM_DRIVER");
+                ne[k++] = acat(a, "PRX_VIRT_DRM=", "1");
+                ne[k++] = acat(a, "PRX_VIRT_DRM_DRIVER=", dv ? dv : g_virt_drm_drv);
+            }
+            const char*kv = env_get(envp, "PRX_ALLOW_KILL_ALL");
+            if (kv ? kv[0] == '1' : g_kill_all) ne[k++] = acat(a, "PRX_ALLOW_KILL_ALL=", "1");
         }
         int has = 0;
         for (int i = 0; i<n; i++) if (envmatch(envp[i], "GLIBC_TUNABLES")) has = 1;
@@ -252,13 +264,14 @@ static void maybe_inject_chromium_flags(struct ar*a, const char*h, long fsz, con
     char**av = *pav;
     int argc = *pargc, end = 1, ni = 0, has_gpu = 0, has_nosb = 0;
     const char*inj[CHR_MAX_FLAGS+2];
-    if (!chr_main_binary(h, fsz)) return;
+    /* the argv checks first: they are pure string work, so a Chromium child (--type=...) returns with no syscall */
     while (end<argc && strcmp(av[end], "--") != 0) end++;
     for (int i = 1; i<end; i++) {
         if (chr_no_inject_arg(av[i])) return;
         if (same_flag(av[i], "--no-sandbox")) has_nosb = 1;
         if (chr_gpu_override(av[i])) has_gpu = 1;
     }
+    if (!chr_main_binary(h, fsz)) return;
     if (!has_nosb) inj[ni++] = "--no-sandbox";
     if (flags && flags[0]) {
         const char*p = flags;

@@ -197,6 +197,11 @@ static int proc_fakeable(const char*p) {
 static int proc_denied(long r) {
     return r == -EACCES || r == -EPERM;
 }
+/* open failed with r: may proc_fallback_open serve p? The host denies it (EACCES/EPERM), or the file is absent: a kernel
+   without CONFIG_PCI has no /proc/bus/pci/devices, and that one is served empty too */
+static int proc_fallback_r(const char*p, long r) {
+    return proc_denied(r) || (r == -ENOENT && strcmp(p, "/proc/bus/pci/devices") == 0);
+}
 /* Contents served only when the host denies the real file. */
 static int proc_fallback_open(const char*p, int fl) {
     static const struct {

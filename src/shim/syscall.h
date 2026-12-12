@@ -47,6 +47,17 @@ EXP long syscall(long n, ...) {
     case N_tkill:
         if (!kg_thread_ok("tkill", a, b)) return fail(EPERM);
         break;
+    /* rt_sigqueueinfo(pid, sig, info) is judged as kill(pid, sig); rt_tgsigqueueinfo(tgid, tid, sig, info) as tgkill;
+       pidfd_send_signal(fd, sig, info, flags) by the process the fd refers to */
+    case N_rt_sigqueueinfo:
+        if (!kg_check("rt_sigqueueinfo", a, a, b)) return fail(EPERM);
+        break;
+    case N_rt_tgsigqueueinfo:
+        if (!kg_thread_ok("rt_tgsigqueueinfo", a, c)) return fail(EPERM);
+        break;
+    case N_pidfd_send_signal:
+        if (!kg_pidfd_check("pidfd_send_signal", (int) a, b)) return fail(EPERM);
+        break;
 #if defined(__aarch64__)
     /* drm_virt.h: raw ioctl/mmap take the same route as the libc entry points (virtual DRM fds and buffers) */
     case N_ioctl:
