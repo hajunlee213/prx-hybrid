@@ -3,7 +3,10 @@
 static int do_access(int dfd, const char*p, int mode, int fl) {
     TR1(dfd, p, !(fl&AT_SYMLINK_NOFOLLOW)) long r = SC4(N_faccessat2, dfd, h1, mode, fl);
     if (r == -ENOSYS) r = SC3(N_faccessat, dfd, h1, mode);
-    if (r == -EACCES && VROOT()) {
+    /* Do not fake DAC permissions over kernel/SELinux denials on /proc or /sys: for instance Android denies
+       reading /sys/bus/pci/devices (mode 0755), and lying from access() makes libpci pick sysfs over our
+       /proc/bus/pci/devices fallback and exit(1) under fake root. */
+    if (r == -EACCES && VROOT() && !(p && (strncmp(p, "/sys/", 5) == 0 || strcmp(p, "/sys") == 0 || strncmp(p, "/proc/", 6) == 0 || strcmp(p, "/proc") == 0))) {
         char st[256];
         if (SC4(N_newfstatat, dfd, h1, st, fl&AT_SYMLINK_NOFOLLOW) == 0) {
             u32 fmode = *(u32*)(st+MODE_OFF);
