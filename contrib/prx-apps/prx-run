@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # prx-run: run a guest GUI app in a prx container on the native Termux X11/XFCE desktop.
 #
-# All apps started through prx-run get the same environment as xfce-session-start and share
-# one persistent session D-Bus (and therefore one unlocked gnome-keyring "Default_Keyring").
-# Host-side only; refuses to run inside a prx container.
+# All apps started through prx-run get the same environment as xfce-session-start and share one
+# persistent session D-Bus per display mode (wayland / x11), so each mode has one unlocked
+# gnome-keyring "Default_Keyring". Host-side only; refuses to run inside a prx container.
 #
 # Usage: prx-run [options] [--] command [args...]
 #        prx-run --dbus-ensure | --dbus-status | --dbus-stop
@@ -20,7 +20,8 @@ fi
 PRX_APPS_CONF="${PRX_APPS_CONF:-$HOME/.config/prx-apps.conf}"
 if [ -r "$PRX_APPS_CONF" ]; then
   _prx_keep=""
-  for _prx_v in PRX_APP_DISTRO PRX_APP_LANG PRX_APP_LC_ALL PRX_APP_DISPLAY PRX_BIN PRX_HOME; do
+  for _prx_v in PRX_APP_DISTRO PRX_APP_LANG PRX_APP_LC_ALL PRX_APP_DISPLAY PRX_BIN PRX_HOME \
+                PRX_NOGPU PRX_KGSL_DEV; do
     if [ "${!_prx_v+set}" = set ]; then
       _prx_keep="$_prx_keep $_prx_v"
       eval "_prx_saved_$_prx_v=\${$_prx_v}"
@@ -55,8 +56,8 @@ DISPLAY_MODE="${PRX_APP_DISPLAY:-auto}"
 KGSL_DEV="${PRX_KGSL_DEV:-/dev/kgsl-3d0}"   # overridable for tests only
 USE_DBUS=1
 ACTION=run
-DBUS_SOCK_GUEST=/tmp/xdg/prx-run-dbus.sock
-DBUS_PID_GUEST=/tmp/xdg/prx-run-dbus.pid
+MODE_EXPLICIT=0      # 1 when --x11 or --wayland was passed on the command line
+WORKDIR=/root        # guest working directory for the app (--workdir)
 
 usage() {
   cat <<'EOF'
@@ -69,15 +70,17 @@ Options:
   --distro NAME     container to use (default: $PRX_APP_DISTRO or ubuntu)
   --nogpu           software rendering (same as PRX_NOGPU=1)
   --no-dbus         do not use the shared session D-Bus
+  --workdir DIR     guest working directory for the app (default: /root)
   --x11             force X11 (Xwayland on Anland KWin, Termux:X11)
   --wayland         force native Wayland (tnland); default whenever the Wayland socket exists
-  --dbus-ensure     start the shared D-Bus if needed, then exit 0
+  --dbus-ensure     start the shared D-Bus of the selected mode if needed, then exit 0
   --dbus-status     print shared D-Bus status; exit 0 if running, 1 if stopped
   --dbus-stop       stop the shared D-Bus and remove its socket/pidfile
+                    (--dbus-status and --dbus-stop cover both mode buses unless --x11/--wayland is given)
   -h, --help        show this help
 
 Config: ${PRX_APPS_CONF:-~/.config/prx-apps.conf} (PRX_APP_DISTRO, PRX_APP_LANG, PRX_APP_LC_ALL,
-PRX_APP_EXTRA_BINDS=("/host:/guest"), PRX_BIN, PRX_HOME).
+PRX_APP_DISPLAY, PRX_NOGPU, PRX_APP_EXTRA_BINDS=("/host:/guest"), PRX_BIN, PRX_HOME).
 EOF
 }
 
@@ -89,8 +92,10 @@ while [ $# -gt 0 ]; do
     --distro=*)    DISTRO="${1#--distro=}"; shift ;;
     --nogpu)       NOGPU=1; shift ;;
     --no-dbus)     USE_DBUS=0; shift ;;
-    --x11)         DISPLAY_MODE=x11; shift ;;
-    --wayland)     DISPLAY_MODE=wayland; shift ;;
+    --workdir)     [ $# -ge 2 ] || die "--workdir needs a directory"; WORKDIR="$2"; shift 2 ;;
+    --workdir=*)   WORKDIR="${1#--workdir=}"; shift ;;
+    --x11)         DISPLAY_MODE=x11; MODE_EXPLICIT=1; shift ;;
+    --wayland)     DISPLAY_MODE=wayland; MODE_EXPLICIT=1; shift ;;
     --dbus-ensure) ACTION=dbus-ensure; shift ;;
     --dbus-status) ACTION=dbus-status; shift ;;
     --dbus-stop)   ACTION=dbus-stop; shift ;;
@@ -100,11 +105,9 @@ while [ $# -gt 0 ]; do
     *)             CMD=("$@"); break ;;
   esac
 done
+case "$WORKDIR" in /*) ;; *) die "--workdir needs an absolute guest path (got: $WORKDIR)" ;; esac
 
 ROOTFS="$PRX_HOME/rootfs/$DISTRO"
-SOCK_HOST="$ROOTFS$DBUS_SOCK_GUEST"
-PID_HOST="$ROOTFS$DBUS_PID_GUEST"
-LOCK_HOST="$ROOTFS/tmp/xdg/prx-run-dbus.lock"
 
 # X11 socket directory: prefer Termux's /tmp, then the system one.
 X11_SOCK_DIR=""
@@ -114,19 +117,108 @@ elif [ -d /tmp/.X11-unix ]; then
   X11_SOCK_DIR=/tmp/.X11-unix
 fi
 
+# X 디스플레이 번호: DISPLAY 에 맞는 소켓이 없으면 있는 소켓 중 첫 번째.
+x11_num="${DISPLAY:-:0}"; x11_num="${x11_num##*:}"; x11_num="${x11_num%%.*}"
+case "$x11_num" in ''|*[!0-9]*) x11_num=0 ;; esac
+if [ -n "$X11_SOCK_DIR" ] && [ ! -S "$X11_SOCK_DIR/X$x11_num" ]; then
+  for s in "$X11_SOCK_DIR"/X[0-9]*; do [ -S "$s" ] && { x11_num="${s##*/X}"; break; }; done
+fi
+
+HAVE_WL=0
+[ -S "$PFX/tmp/run/wayland-0" ] && HAVE_WL=1
+
+case "$DISPLAY_MODE" in
+  auto|x11|wayland) ;;
+  *) echo "prx-run: warning: invalid PRX_APP_DISPLAY '$DISPLAY_MODE' (use auto, x11 or wayland); using auto" >&2
+     DISPLAY_MODE=auto ;;
+esac
+WAYLAND=$HAVE_WL                       # auto and wayland: Wayland when the compositor socket exists
+[ "$DISPLAY_MODE" = x11 ] && WAYLAND=0
+if [ "$ACTION" = run ] && [ "$DISPLAY_MODE" = wayland ] && [ "$HAVE_WL" = 0 ]; then
+  echo "prx-run: warning: wayland requested but no $PFX/tmp/run/wayland-0; using X11" >&2
+fi
+# Mode name for the guest app wrappers (chrome-session, claude-session, antigravity-session read <APP>_OZONE)
+# and for XDG_SESSION_TYPE.
+MODE_NAME=x11
+[ "$WAYLAND" = 1 ] && MODE_NAME=wayland
+
 # ---- shared D-Bus -----------------------------------------------------------
+# One bus per display mode: prx-run-dbus-wayland.* and prx-run-dbus-x11.* under the guest /tmp/xdg.
+# prx-run-dbus.* is the single bus of older versions; --dbus-stop still cleans it up.
+DBUS_MODE=""
+DBUS_SOCK_GUEST=""
+DBUS_PID_GUEST=""
+SOCK_HOST=""
+PID_HOST=""
+LOCK_HOST=""
+
+# dbus_use BASE: point the socket, pidfile and lock paths at /tmp/xdg/BASE.{sock,pid} and BASE.lock.
+dbus_use() {
+  DBUS_SOCK_GUEST="/tmp/xdg/$1.sock"
+  DBUS_PID_GUEST="/tmp/xdg/$1.pid"
+  SOCK_HOST="$ROOTFS$DBUS_SOCK_GUEST"
+  PID_HOST="$ROOTFS$DBUS_PID_GUEST"
+  LOCK_HOST="$ROOTFS/tmp/xdg/$1.lock"
+}
+
+# dbus_select MODE: select the bus of a display mode (wayland | x11).
+dbus_select() {
+  DBUS_MODE="$1"
+  dbus_use "prx-run-dbus-$1"
+}
+
+# Modes that --dbus-status / --dbus-stop act on: the explicitly requested one, otherwise both.
+bus_modes() {
+  if [ "$MODE_EXPLICIT" = 1 ]; then echo "$DISPLAY_MODE"; else echo "wayland x11"; fi
+}
+
+# pid_is_dbus PID: success only for a live dbus-daemon, so a reused pid is never signalled or trusted.
+pid_is_dbus() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$(cat "/proc/$1/comm" 2>/dev/null)" = dbus-daemon ]
+}
+
 dbus_alive() {
   [ -S "$SOCK_HOST" ] && [ -r "$PID_HOST" ] || return 1
-  local pid
-  pid="$(cat "$PID_HOST" 2>/dev/null)"
-  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-  kill -0 "$pid" 2>/dev/null
+  pid_is_dbus "$(cat "$PID_HOST" 2>/dev/null)"
 }
 
 dbus_clean_stale() {
   rm -f "$SOCK_HOST" "$PID_HOST"
 }
 
+# 게스트 바인드 대상은 rootfs 안에 있어야 하므로 호스트에서 빈 파일을 미리 만든다.
+ensure_bind_target() {
+  [ -e "$1" ] && return 0
+  mkdir -p "$(dirname "$1")" && : > "$1"
+}
+
+# Lock: mkdir is atomic. The holder writes its PID into LOCK_HOST/pid. A lock whose holder is dead is
+# reclaimed at once; a lock older than 15s is reclaimed in any case. Returns 0 when this call took it.
+dbus_lock_take() {
+  if mkdir "$LOCK_HOST" 2>/dev/null; then
+    echo "$$" > "$LOCK_HOST/pid" 2>/dev/null || true
+    return 0
+  fi
+  [ -d "$LOCK_HOST" ] || return 1
+  local hpid now mtime stale=0
+  hpid="$(cat "$LOCK_HOST/pid" 2>/dev/null)"
+  case "$hpid" in ''|*[!0-9]*) hpid="" ;; esac
+  if [ -n "$hpid" ] && ! kill -0 "$hpid" 2>/dev/null; then
+    stale=1
+  else
+    now="$(date +%s)"
+    mtime="$(stat -c %Y "$LOCK_HOST" 2>/dev/null || echo "$now")"
+    [ $((now - mtime)) -gt 15 ] && stale=1
+  fi
+  if [ "$stale" = 1 ]; then
+    rm -f "$LOCK_HOST/pid"
+    rmdir "$LOCK_HOST" 2>/dev/null || true
+  fi
+  return 1
+}
+
+# Start the selected mode's bus if it is not running. Returns 0 when a live bus is available.
 ensure_shared_dbus() {
   [ -n "$PRX_BIN" ] && [ -x "$PRX_BIN" ] || return 1
   [ -d "$ROOTFS" ] || return 1
@@ -135,19 +227,9 @@ ensure_shared_dbus() {
   mkdir -p "$ROOTFS/tmp/xdg" 2>/dev/null || return 1
   chmod 700 "$ROOTFS/tmp/xdg" 2>/dev/null || true
 
-  # Portable lock: mkdir is atomic. Retry for up to 3s; reclaim a lock older than 15s.
   local tries=0 got=0
   while [ "$tries" -lt 60 ]; do
-    if mkdir "$LOCK_HOST" 2>/dev/null; then got=1; break; fi
-    if [ -d "$LOCK_HOST" ]; then
-      local now mtime
-      now="$(date +%s)"
-      mtime="$(stat -c %Y "$LOCK_HOST" 2>/dev/null || echo "$now")"
-      if [ $((now - mtime)) -gt 15 ]; then
-        rmdir "$LOCK_HOST" 2>/dev/null || true
-        continue
-      fi
-    fi
+    if dbus_lock_take; then got=1; break; fi
     sleep 0.05
     tries=$((tries + 1))
   done
@@ -164,18 +246,28 @@ ensure_shared_dbus() {
     rc=0
   else
     dbus_clean_stale
-    local dbus_binds=()
+    local dbus_binds=() bus_env=()
+    if [ "$DBUS_MODE" = wayland ]; then
+      bus_env=(WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland)
+      if [ -S "$PFX/tmp/run/wayland-0" ]; then
+        ensure_bind_target "$ROOTFS/tmp/xdg/wayland-0"
+        dbus_binds+=(-b "$PFX/tmp/run/wayland-0:/tmp/xdg/wayland-0")
+      fi
+    else
+      bus_env=("DISPLAY=:$x11_num" XDG_SESSION_TYPE=x11)
+      [ -n "$X11_SOCK_DIR" ] && [ -d "$X11_SOCK_DIR" ] && dbus_binds+=(-b "$X11_SOCK_DIR:/tmp/.X11-unix")
+    fi
     for d in "$PFX/tmp/run/nimf" "$PFX/tmp/nimf"; do
       [ -S "$d/socket" ] && { dbus_binds+=(-b "$d:/tmp/nimf"); break; }
     done
-    [ -n "${X11_SOCK_DIR:-}" ] && [ -d "$X11_SOCK_DIR" ] && dbus_binds+=(-b "$X11_SOCK_DIR:/tmp/.X11-unix")
 
     # dbus-daemon runs with --nofork so `prx login` stays alive as the session owner: prx_reap()
     # kills session children when `prx login` exits. Killing the recorded pid reaps dbus and keyring.
     nohup "$PRX_BIN" login "$DISTRO" --no-root-id -w /root ${dbus_binds[@]+"${dbus_binds[@]}"} -- \
-      env DISPLAY="${DISPLAY:-:0}" HOME=/root LANG="$APP_LANG" LC_ALL="$APP_LC_ALL" \
-      XDG_CURRENT_DESKTOP=XFCE XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR=/tmp/xdg \
-      sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg; rm -f /tmp/xdg/prx-run-dbus.sock; exec dbus-daemon --session --address="unix:path=/tmp/xdg/prx-run-dbus.sock" --nofork --print-pid=3 3>/tmp/xdg/prx-run-dbus.pid' \
+      env "${bus_env[@]}" HOME=/root LANG="$APP_LANG" LC_ALL="$APP_LC_ALL" \
+      XDG_CURRENT_DESKTOP=XFCE XDG_RUNTIME_DIR=/tmp/xdg \
+      sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg; rm -f "$1"; exec dbus-daemon --session --address="unix:path=$1" --nofork --print-pid=3 3>"$2"' \
+      sh "$DBUS_SOCK_GUEST" "$DBUS_PID_GUEST" \
       </dev/null >/dev/null 2>&1 &
 
     local i=0
@@ -185,50 +277,85 @@ ensure_shared_dbus() {
       i=$((i + 1))
     done
   fi
+  rm -f "$LOCK_HOST/pid"
   rmdir "$LOCK_HOST" 2>/dev/null || true
   return "$rc"
 }
 
 stop_shared_dbus() {
+  local pid="" i=0
   if [ -r "$PID_HOST" ]; then
-    local pid
     pid="$(cat "$PID_HOST" 2>/dev/null)"
-    case "$pid" in ''|*[!0-9]*) ;; *) kill "$pid" 2>/dev/null || true ;; esac
+    pid_is_dbus "$pid" && kill "$pid" 2>/dev/null
   fi
   # Give the session a moment to exit, then clean up whatever is left.
-  local i=0
-  while [ "$i" -lt 20 ] && [ -r "$PID_HOST" ] && dbus_alive; do sleep 0.05; i=$((i + 1)); done
+  while [ "$i" -lt 20 ] && [ -n "$pid" ] && pid_is_dbus "$pid"; do sleep 0.05; i=$((i + 1)); done
   dbus_clean_stale
 }
 
 case "$ACTION" in
   dbus-status)
-    if dbus_alive; then
-      echo "prx-run: shared D-Bus running (pid $(cat "$PID_HOST"), socket $SOCK_HOST)"
-      exit 0
-    fi
-    echo "prx-run: shared D-Bus stopped"
+    running=0
+    for m in $(bus_modes); do
+      dbus_select "$m"
+      if dbus_alive; then
+        echo "prx-run: shared D-Bus ($m) running (pid $(cat "$PID_HOST"), socket $SOCK_HOST)"
+        running=1
+      else
+        echo "prx-run: shared D-Bus ($m) stopped"
+      fi
+    done
+    [ "$running" = 1 ] && exit 0
     exit 1
     ;;
   dbus-stop)
-    stop_shared_dbus
+    for m in $(bus_modes); do
+      dbus_select "$m"
+      stop_shared_dbus
+    done
+    if [ "$MODE_EXPLICIT" != 1 ]; then
+      dbus_use prx-run-dbus   # single bus of older prx-run versions
+      stop_shared_dbus
+    fi
     echo "prx-run: shared D-Bus stopped"
     exit 0
     ;;
   dbus-ensure)
     [ -n "$PRX_BIN" ] || die "prx not found (set PRX_BIN)"
-    ensure_shared_dbus || die "could not start the shared D-Bus in $DISTRO"
+    dbus_select "$MODE_NAME"
+    ensure_shared_dbus || die "could not start the shared D-Bus ($MODE_NAME) in $DISTRO"
     exit 0
     ;;
 esac
+
+# Best-effort helper daemons (silent; never fail or hang the launch).
+# Looked up next to PRX_BIN, then on PATH, then in $HOME/.local/bin.
+helper_bin() {
+  local n="$1" d
+  if [ -x "$(dirname "$PRX_BIN")/$n" ]; then echo "$(dirname "$PRX_BIN")/$n"; return 0; fi
+  d="$(command -v "$n" 2>/dev/null || true)"
+  if [ -n "$d" ]; then echo "$d"; return 0; fi
+  if [ -x "$HOME/.local/bin/$n" ]; then echo "$HOME/.local/bin/$n"; return 0; fi
+  return 1
+}
+
+run_helper_ensure() {
+  local exe
+  exe="$(helper_bin "$1")" || return 0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 2 "$exe" ensure >/dev/null 2>&1 || true
+  else
+    "$exe" ensure >/dev/null 2>&1 &
+  fi
+  return 0
+}
 
 # ---- run a guest command ----------------------------------------------------
 [ "${#CMD[@]}" -gt 0 ] || { usage >&2; exit 2; }
 [ -n "$PRX_BIN" ] && [ -x "$PRX_BIN" ] || die "prx not found (set PRX_BIN or install prx)"
 
-# Best-effort helper daemons (silent; never fail the launch).
-[ -x "$HOME/.local/bin/prx-open-daemon" ] && "$HOME/.local/bin/prx-open-daemon" ensure >/dev/null 2>&1 || true
-[ -x "$HOME/.local/bin/prx-sudo-daemon" ] && "$HOME/.local/bin/prx-sudo-daemon" ensure >/dev/null 2>&1 || true
+run_helper_ensure prx-open-daemon
+run_helper_ensure prx-sudo-daemon
 
 binds=()
 [ -n "$X11_SOCK_DIR" ] && binds+=(-b "$X11_SOCK_DIR:/tmp/.X11-unix")
@@ -257,30 +384,6 @@ if [ "${PRX_APP_EXTRA_BINDS+set}" = set ]; then
 fi
 
 # Wayland (Anland KWin): 호스트 Wayland/PulseAudio 소켓이 있을 때만 게스트 /tmp/xdg 로 바인드한다.
-# 바인드 대상은 게스트 rootfs 안에 있어야 하므로 호스트에서 빈 파일을 미리 만든다.
-ensure_bind_target() {
-  [ -e "$1" ] && return 0
-  mkdir -p "$(dirname "$1")" && : > "$1"
-}
-# X 디스플레이 번호: DISPLAY 에 맞는 소켓이 없으면 있는 소켓 중 첫 번째.
-x11_num="${DISPLAY:-:0}"; x11_num="${x11_num##*:}"; x11_num="${x11_num%%.*}"
-case "$x11_num" in ''|*[!0-9]*) x11_num=0 ;; esac
-if [ -n "$X11_SOCK_DIR" ] && [ ! -S "$X11_SOCK_DIR/X$x11_num" ]; then
-  for s in "$X11_SOCK_DIR"/X[0-9]*; do [ -S "$s" ] && { x11_num="${s##*/X}"; break; }; done
-fi
-HAVE_X=0
-[ -n "$X11_SOCK_DIR" ] && [ -S "$X11_SOCK_DIR/X$x11_num" ] && HAVE_X=1
-HAVE_WL=0
-[ -S "$PFX/tmp/run/wayland-0" ] && HAVE_WL=1
-case "$DISPLAY_MODE" in
-  x11)     WAYLAND=0 ;;
-  wayland) WAYLAND=$HAVE_WL; [ "$HAVE_WL" = 1 ] || echo "prx-run: warning: --wayland but no $PFX/tmp/run/wayland-0; using X11" >&2 ;;
-  *)       WAYLAND=$HAVE_WL ;;   # auto: Wayland when the compositor socket exists, X11 otherwise
-esac
-# Mode name for the guest app wrappers (chrome-session, claude-session, antigravity-session read <APP>_OZONE).
-MODE_NAME=x11
-[ "$WAYLAND" = 1 ] && MODE_NAME=wayland
-SESSION_TYPE="$MODE_NAME"
 if [ "$WAYLAND" = 1 ]; then
   ensure_bind_target "$ROOTFS/tmp/xdg/wayland-0"
   binds+=(-b "$PFX/tmp/run/wayland-0:/tmp/xdg/wayland-0")
@@ -325,7 +428,12 @@ fi
 
 DBUS_OK=0
 if [ "$USE_DBUS" = 1 ]; then
-  if ensure_shared_dbus; then DBUS_OK=1; fi
+  dbus_select "$MODE_NAME"
+  if ensure_shared_dbus; then
+    DBUS_OK=1
+  else
+    echo "prx-run: warning: shared D-Bus ($MODE_NAME) could not start in $DISTRO; running the app without it" >&2
+  fi
 fi
 
 # Guest environment, matching xfce-session-start.
@@ -335,7 +443,7 @@ envs=(
   "LANG=$APP_LANG"
   "LC_ALL=$APP_LC_ALL"
   "XDG_CURRENT_DESKTOP=XFCE"
-  "XDG_SESSION_TYPE=$SESSION_TYPE"
+  "XDG_SESSION_TYPE=$MODE_NAME"
   "XDG_RUNTIME_DIR=/tmp/xdg"
   # Guest-only storage: the guest env is clean (prx login runs env -i) and no host HOME/.config is bound.
   "XDG_CONFIG_HOME=/root/.config"
@@ -364,18 +472,30 @@ else
   [ -n "${XMODIFIERS:-}" ] && envs+=("XMODIFIERS=$XMODIFIERS")
 fi
 
+# Chromium-family flags: one set per (display mode, GPU) combination.
+chromium="--test-type --disable-crash-reporter"
 if [ "$GPU" = 1 ]; then
-  envs+=(
-    "GSK_RENDERER=vulkan"
-    "PRX_CHROMIUM_FLAGS=--test-type --disable-crash-reporter --ignore-gpu-blocklist --use-gl=angle --use-angle=vulkan --enable-features=Vulkan"
-  )
+  if [ "$WAYLAND" = 1 ]; then
+    # Wayland: ANGLE GLES (no Vulkan on Wayland here); GPU compositing via PRX_VIRT_DRM=1 + linear dmabuf.
+    chromium="$chromium --ignore-gpu-blocklist --use-gl=angle --use-angle=gles --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3"
+  else
+    chromium="$chromium --ignore-gpu-blocklist --use-gl=angle --use-angle=vulkan --enable-features=Vulkan --ozone-platform=x11"
+  fi
+elif [ "$WAYLAND" = 1 ]; then
+  chromium="$chromium --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3"
+else
+  chromium="$chromium --ozone-platform=x11"
+fi
+envs+=("PRX_CHROMIUM_FLAGS=$chromium")
+
+if [ "$GPU" = 1 ]; then
+  envs+=("GSK_RENDERER=vulkan")
 else
   envs+=(
     "GSK_RENDERER=cairo"
     "LIBGL_ALWAYS_SOFTWARE=1"
     "GALLIUM_DRIVER=llvmpipe"
     "MESA_LOADER_DRIVER_OVERRIDE=llvmpipe"
-    "PRX_CHROMIUM_FLAGS=--test-type --disable-crash-reporter"
   )
 fi
 # Vulkan ICD (freedreno/kgsl): GPU 모드이고 LIBGL_ALWAYS_SOFTWARE!=1 이고 게스트에 ICD 파일이 있을 때만 지정한다.
@@ -390,18 +510,6 @@ if [ "$WAYLAND" = 1 ]; then
     # Virtual DRM render node + linear dmabuf, Turnip on KGSL (no UBWC/tiling), as used by the guest wrappers.
     envs+=("PRX_VIRT_DRM=1" "FD_MESA_DEBUG=noubwc,notile" "MESA_LOADER_DRIVER_OVERRIDE=kgsl" "TURNIP_KMD=kgsl" "FD_FORCE_KGSL=1")
   fi
-  # Chromium 계열 앱은 Wayland에서 Vulkan이 미지원이므로 ANGLE GLES + 가상 DRM(PRX_VIRT_DRM=1) + 선형 dmabuf로 GPU 합성한다.
-  for i in "${!envs[@]}"; do
-    case "${envs[$i]}" in
-      PRX_CHROMIUM_FLAGS=*)
-        if [ "$GPU" = 1 ]; then
-          envs[$i]="PRX_CHROMIUM_FLAGS=--test-type --disable-crash-reporter --ignore-gpu-blocklist --use-gl=angle --use-angle=gles --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3"
-        else
-          envs[$i]+=" --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3"
-        fi
-        ;;
-    esac
-  done
 else
   envs+=(${XAUTH_ENV[@]+"${XAUTH_ENV[@]}"})
   # Anland KWin 의 Xwayland: 게스트 GPU 버퍼(KGSL dma-buf)를 DRI3 로 넘기면 glamor 가 가져오지 못한다
@@ -411,22 +519,17 @@ else
     envs+=("MESA_VK_WSI_DEBUG=sw" "LIBGL_DRI3_DISABLE=1")
     [ "$GPU" = 1 ] && envs+=("WGPU_BACKEND=vulkan")
   fi
-  for i in "${!envs[@]}"; do
-    case "${envs[$i]}" in PRX_CHROMIUM_FLAGS=*) envs[$i]+=" --ozone-platform=x11" ;; esac
-  done
 fi
 
 envargs=()
 for e in "${envs[@]}"; do envargs+=(-e "$e"); done
-# X11 모드: 호스트(KDE 메뉴 등)에서 넘어온 WAYLAND_DISPLAY 를 게스트에서 지운다. 남아 있으면 Electron/GTK 가 Wayland 를 시도한다.
-[ "$WAYLAND" = 0 ] && CMD=(env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET "${CMD[@]}")
 
 if [ "$DBUS_OK" = 1 ]; then
   envargs+=(-e "DBUS_SESSION_BUS_ADDRESS=unix:path=$DBUS_SOCK_GUEST")
   # Unlock the default keyring over the shared bus before the app starts; failures are ignored.
   GUEST_WRAP='mkdir -p /tmp/xdg && chmod 700 /tmp/xdg; timeout 2 dbus-send --session --dest=org.freedesktop.secrets --print-reply /org/freedesktop/secrets org.freedesktop.Secret.Service.Unlock array:objpath:/org/freedesktop/secrets/aliases/default >/dev/null 2>&1 || true; exec "$@"'
-  exec "$PRX_BIN" login "$DISTRO" --no-root-id -w /root ${binds[@]+"${binds[@]}"} ${envargs[@]+"${envargs[@]}"} -- \
+  exec "$PRX_BIN" login "$DISTRO" --no-root-id -w "$WORKDIR" ${binds[@]+"${binds[@]}"} ${envargs[@]+"${envargs[@]}"} -- \
     sh -c "$GUEST_WRAP" prx-run "${CMD[@]}"
 fi
 
-exec "$PRX_BIN" login "$DISTRO" --no-root-id -w /root ${binds[@]+"${binds[@]}"} ${envargs[@]+"${envargs[@]}"} -- "${CMD[@]}"
+exec "$PRX_BIN" login "$DISTRO" --no-root-id -w "$WORKDIR" ${binds[@]+"${binds[@]}"} ${envargs[@]+"${envargs[@]}"} -- "${CMD[@]}"

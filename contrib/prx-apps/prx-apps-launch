@@ -29,7 +29,7 @@ if command -v xfce4-terminal >/dev/null 2>&1; then
     --color-text="#000000" \
     --working-directory="$HOME" \
     -T "PRX Apps" \
-    -e "$PRX_APPS_BIN"
+    -x "$PRX_APPS_BIN"   # -x takes the rest of the line as argv: paths with spaces stay one argument
 fi
 
 if command -v x-terminal-emulator >/dev/null 2>&1; then

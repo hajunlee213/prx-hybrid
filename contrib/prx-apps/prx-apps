@@ -5,6 +5,7 @@ Standard library only. Without a subcommand it opens a curses TUI (needs a tty);
 list / pin / unpin / run / sync are scriptable. Launches go through prx-run.
 
 Environment variables override ~/.config/prx-apps.conf (KEY=VALUE lines, never executed).
+Path values in the config may use $VARS and ~ (for example PRX_HOME=$HOME/.local/share/prx).
 """
 from __future__ import annotations
 
@@ -18,10 +19,12 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 
 GEN_MARK = "# Generated-By: prx-apps"
+DEFAULT_DISTRO = "ubuntu"
 REGULAR_CATS = {"Development", "Network", "Graphics", "AudioVideo", "Office", "Game"}
 SETTINGS_CATS = {"Settings", "X-XFCE-SettingsDialog"}
 SETTINGS_HELPERS = {"XFCE", "GNOME"}
@@ -41,11 +44,16 @@ ICON_DIRS = (
     "root/.local/share/icons",
     "usr/share/icons/Adwaita/scalable/apps",
 )
+# Where a relative TryExec= is looked up inside the guest (its PATH, roughly).
+GUEST_BIN_DIRS = ("usr/local/sbin", "usr/local/bin", "usr/sbin", "usr/bin", "sbin", "bin")
+PATH_KEYS = ("PRX_HOME", "PRX_BIN", "PRX_RUN_BIN", "PRX_APPS_BINDIR")
+DISTRO_RE = re.compile(r"[A-Za-z0-9._-]+")
 FIELD_RE = re.compile(r"%([fFuUdDnNickvm%])")
 CLI_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9_./:=@+,-]+$")
 DESKTOP_UNESCAPE = {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
 TERMUX_BASH = "/data/data/com.termux/files/usr/bin/bash"
+LAUNCH_WAIT = 0.2   # seconds a fresh launch gets to fail before it counts as started
 
 
 class PrxError(Exception):
@@ -103,17 +111,26 @@ class Settings:
         return self.xdg_data / "icons"
 
 
+def expand_path(value: str) -> str:
+    """Expand $VARS and a leading ~ the way a shell would ('$HOME/x' and '~/x' both work)."""
+    return os.path.expanduser(os.path.expandvars(value))
+
+
 def load_settings(distro: str | None = None) -> Settings:
     home = Path(os.environ.get("HOME") or Path.home())
     conf_path = Path(os.environ.get("PRX_APPS_CONF") or home / ".config" / "prx-apps.conf")
     conf = read_conf(conf_path)
 
     def pick(name: str, default: str) -> str:
-        return os.environ.get(name) or conf.get(name) or default
+        value = os.environ.get(name) or conf.get(name) or default
+        return expand_path(value) if name in PATH_KEYS else value
 
+    name = distro or pick("PRX_APP_DISTRO", DEFAULT_DISTRO)
+    if not DISTRO_RE.fullmatch(name) or name in (".", ".."):
+        raise PrxError(f"invalid distro name {name!r} (use letters, digits, '.', '_' or '-')")
     bindir = Path(pick("PRX_APPS_BINDIR", str(home / ".local" / "bin")))
     return Settings(
-        distro=distro or pick("PRX_APP_DISTRO", "debian"),
+        distro=name,
         prx_home=Path(pick("PRX_HOME", str(home / ".local" / "share" / "prx"))),
         xdg_data=Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share"),
         bindir=bindir,
@@ -159,6 +176,11 @@ def pad_width(s: str, width: int) -> str:
 
 def unescape_value(v: str) -> str:
     return re.sub(r"\\(.)", lambda m: DESKTOP_UNESCAPE.get(m.group(1), m.group(1)), v)
+
+
+def esc_value(text: str) -> str:
+    """Make TEXT safe as a .desktop value: no line breaks, and backslashes escaped."""
+    return clean_text(text).replace("\\", "\\\\")
 
 
 def parse_entry(path: Path) -> tuple[dict[str, str], dict[str, str]] | None:
@@ -250,6 +272,56 @@ def is_hidden_by_default(entry: dict[str, str], cats: list[str], only: list[str]
     return False
 
 
+# ---------------------------------------------------------------- guest filesystem
+
+def guest_resolve(rootfs: Path, guest: str) -> Path | None:
+    """Map an absolute guest path to a host path inside ROOTFS, following guest symlinks the way
+    chroot would: absolute link targets are re-rooted at ROOTFS and '..' cannot climb above it.
+    The result may not exist. None when the symlinks loop."""
+    pending = [c for c in guest.split("/") if c not in ("", ".")]
+    done: list[str] = []
+    hops = 0
+    while pending:
+        comp = pending.pop(0)
+        if comp == "..":
+            if done:
+                done.pop()
+            continue
+        cand = rootfs.joinpath(*done, comp)
+        if cand.is_symlink():
+            hops += 1
+            if hops > 40:
+                return None
+            target = os.readlink(cand)
+            if target.startswith("/"):
+                done = []
+            pending = [c for c in target.split("/") if c not in ("", ".")] + pending
+            continue
+        done.append(comp)
+    return rootfs.joinpath(*done)
+
+
+def guest_is_file(rootfs: Path, guest: str) -> Path | None:
+    p = guest_resolve(rootfs, guest)
+    return p if p is not None and p.is_file() else None
+
+
+def is_guest_exec(rootfs: Path, guest: str) -> bool:
+    p = guest_is_file(rootfs, guest)
+    return p is not None and os.access(p, os.X_OK)
+
+
+def tryexec_found(rootfs: Path, value: str) -> bool:
+    if value.startswith("/"):
+        return is_guest_exec(rootfs, value)
+    return any(is_guest_exec(rootfs, f"/{d}/{value}") for d in GUEST_BIN_DIRS)
+
+
+def guest_dir_ok(rootfs: Path, guest: str) -> bool:
+    p = guest_resolve(rootfs, guest)
+    return p is not None and p.is_dir()
+
+
 @dataclasses.dataclass
 class App:
     desktop_id: str
@@ -265,9 +337,11 @@ class App:
     mime_type: str = ""
     comment: str = ""
     slug: str = ""
+    terminal: bool = False   # Terminal=true: not pinnable
+    workdir: str = ""        # Path= when it is an existing absolute guest directory
 
 
-def load_app(path: Path) -> App | None:
+def load_app(path: Path, rootfs: Path) -> App | None:
     parsed = parse_entry(path)
     if parsed is None:
         return None
@@ -280,6 +354,9 @@ def load_app(path: Path) -> App | None:
     exec_str = entry.get("Exec", "")
     if not base_name or not exec_str:
         return None
+    tryexec = entry.get("TryExec", "")
+    if tryexec and not tryexec_found(rootfs, tryexec):
+        return None  # freedesktop: an entry whose TryExec is missing is not offered
     cmd, multi = parse_exec(exec_str)
     if not cmd:
         return None
@@ -290,6 +367,9 @@ def load_app(path: Path) -> App | None:
             break
     cats = [c for c in entry.get("Categories", "").split(";") if c]
     only = [x for x in entry.get("OnlyShowIn", "").split(";") if x]
+    workdir = entry.get("Path", "")
+    if not (workdir.startswith("/") and guest_dir_ok(rootfs, workdir)):
+        workdir = ""  # relative or missing Path= is ignored
     return App(
         desktop_id=path.stem,
         path=path,
@@ -303,6 +383,8 @@ def load_app(path: Path) -> App | None:
         startup_wm_class=clean_text(entry.get("StartupWMClass", "")),
         mime_type=clean_text(entry.get("MimeType", "")),
         comment=clean_text(entry.get("Comment", "")),
+        terminal=entry.get("Terminal", "").lower() == "true",
+        workdir=workdir,
     )
 
 
@@ -340,7 +422,7 @@ def scan_apps(s: Settings) -> list[App]:
             seen.add(p.name)
             if not p.is_file():
                 continue
-            app = load_app(p)
+            app = load_app(p, s.rootfs)
             if app is not None:
                 apps.append(app)
     assign_slugs(apps)
@@ -362,19 +444,21 @@ def find_app(apps: list[App], key: str, distro: str) -> App:
 # ---------------------------------------------------------------- icons
 
 def resolve_icon(s: Settings, icon: str) -> Path | None:
-    if not icon:
+    """Find the icon file inside the guest rootfs. Never leaves the rootfs, and never follows a
+    guest symlink onto the host."""
+    if not icon or "\0" in icon or any(part == ".." for part in icon.split("/")):
         return None
     if icon.startswith("/"):
-        base = s.rootfs / icon.lstrip("/")
-        for cand in (base, base.with_name(base.name + ".svg"), base.with_name(base.name + ".png")):
-            if cand.is_file():
-                return cand
+        for cand in (icon, icon + ".svg", icon + ".png"):
+            found = guest_is_file(s.rootfs, cand)
+            if found is not None:
+                return found
         return None
     for rel in ICON_DIRS:
         for name in (icon + ".svg", icon + ".png", icon):
-            cand = s.rootfs / rel / name
-            if cand.is_file():
-                return cand
+            found = guest_is_file(s.rootfs, f"/{rel}/{name}")
+            if found is not None:
+                return found
     return None
 
 
@@ -384,11 +468,35 @@ def remove_icon_files(s: Settings, slug: str) -> None:
     prefix = f"prx-app-{slug}"
     for p in s.icons_dir.iterdir():
         if p.name == prefix or p.name.startswith(prefix + "."):
-            if p.is_file():
+            if p.is_symlink() or p.is_file():
                 p.unlink()
 
 
 # ---------------------------------------------------------------- generated files
+
+def _tmp_for(path: Path) -> Path:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    if tmp.is_symlink() or tmp.exists():
+        tmp.unlink()
+    return tmp
+
+
+def write_atomic(path: Path, text: str, mode: int) -> None:
+    """Write via a temp file and os.replace: a symlink already at PATH is replaced, never followed."""
+    tmp = _tmp_for(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def copy_atomic(src: Path, dst: Path) -> None:
+    tmp = _tmp_for(dst)
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+
 
 def read_meta(path: Path) -> dict[str, str] | None:
     """Return the PRX-* metadata of a prx-apps generated file, or None if it is not one."""
@@ -406,9 +514,11 @@ def read_meta(path: Path) -> dict[str, str] | None:
     return meta
 
 
-def owned_by(path: Path, desktop_id: str) -> bool:
+def cli_owned(s: Settings, path: Path, desktop_id: str) -> bool:
+    """A CLI shortcut we may reuse: ours, for this app, and for this container."""
     meta = read_meta(path)
-    return meta is not None and meta.get("PRX-Source-Id") == desktop_id
+    return (meta is not None and meta.get("PRX-Source-Id") == desktop_id
+            and meta.get("PRX-Distro", s.distro) == s.distro)
 
 
 @dataclasses.dataclass
@@ -457,6 +567,16 @@ def dexec_arg(tok: str) -> str:
     return '"' + esc + '"'
 
 
+def run_prefix(s: Settings, nogpu: bool, workdir: str) -> list[str]:
+    """The prx-run arguments in front of the guest command."""
+    argv = [str(s.prx_run), "--distro", s.distro]
+    if nogpu:
+        argv.append("--nogpu")
+    if workdir:
+        argv += ["--workdir", workdir]
+    return argv + ["--"]
+
+
 def default_cli(slug: str) -> str:
     return slug if slug.endswith("-prx") else f"{slug}-prx"
 
@@ -468,7 +588,7 @@ def choose_cli(s: Settings, app: App, requested: str, explicit: bool) -> str | N
         cands = [c for c in (requested, default_cli(app.slug), f"{app.slug}-prx-app") if c]
     for c in dict.fromkeys(cands):
         p = s.bindir / c
-        if not (p.exists() or p.is_symlink()) or owned_by(p, app.desktop_id):
+        if not (p.exists() or p.is_symlink()) or cli_owned(s, p, app.desktop_id):
             return c
     if explicit:
         raise PrxError(f"{s.bindir / requested} exists and was not created by prx-apps; pick another --cli-name")
@@ -482,19 +602,22 @@ def cli_text(s: Settings, app: App, nogpu: bool) -> str:
     head = f"exec {shdq(str(s.prx_run))} --distro {shdq(s.distro)}"
     if nogpu:
         head += " --nogpu"
+    if app.workdir:
+        head += f" --workdir {shlex.quote(app.workdir)}"
     head += " --"
     tokens = " ".join(shlex.quote(t) for t in app.cmd)
     return "\n".join([
         shebang,
         GEN_MARK,
-        f"# PRX-Source-Id: {app.desktop_id}",
+        f"# PRX-Source-Id: {clean_text(app.desktop_id)}",
+        f"# PRX-Distro: {clean_text(s.distro)}",
         f'{head} {tokens} "$@"',
         "",
     ])
 
 
 def desktop_text(s: Settings, app: App, nogpu: bool, cli: str, icon_dst: Path | None) -> str:
-    argv = [str(s.prx_run), "--distro", s.distro] + (["--nogpu"] if nogpu else []) + ["--"] + app.cmd
+    argv = run_prefix(s, nogpu, app.workdir) + app.cmd
     exec_line = " ".join(dexec_arg(t) for t in argv)
     if app.multi:
         exec_line += f" %{app.multi}"
@@ -503,25 +626,25 @@ def desktop_text(s: Settings, app: App, nogpu: bool, cli: str, icon_dst: Path | 
     comment = app.comment or f"prx app {app.desktop_id} ({s.distro})"
     lines = [
         GEN_MARK,
-        f"# PRX-Source-Id: {app.desktop_id}",
-        f"# PRX-Distro: {s.distro}",
-        f"# PRX-Cli-Name: {cli}",
+        f"# PRX-Source-Id: {clean_text(app.desktop_id)}",
+        f"# PRX-Distro: {clean_text(s.distro)}",
+        f"# PRX-Cli-Name: {clean_text(cli)}",
         f"# PRX-NoGPU: {1 if nogpu else 0}",
         "[Desktop Entry]",
         "Type=Application",
         "Version=1.0",
-        f"Name={disp_name}",
-        f"Comment={comment}",
+        f"Name={esc_value(disp_name)}",
+        f"Comment={esc_value(comment)}",
         f"Exec={exec_line}",
-        f"Icon={icon_dst if icon_dst else 'application-x-executable'}",
+        f"Icon={esc_value(str(icon_dst)) if icon_dst else 'application-x-executable'}",
         "Terminal=false",
         "StartupNotify=true",
     ]
     if app.startup_wm_class:
-        lines.append(f"StartupWMClass={app.startup_wm_class}")
+        lines.append(f"StartupWMClass={esc_value(app.startup_wm_class)}")
     lines.append(f"Categories={';'.join(cats)};")
     if app.mime_type:
-        lines.append(f"MimeType={app.mime_type}")
+        lines.append(f"MimeType={esc_value(app.mime_type)}")
     lines.append("")
     return "\n".join(lines)
 
@@ -529,17 +652,31 @@ def desktop_text(s: Settings, app: App, nogpu: bool, cli: str, icon_dst: Path | 
 def update_db(s: Settings) -> None:
     exe = shutil.which("update-desktop-database")
     if exe and s.apps_dir.is_dir():
-        subprocess.run([exe, str(s.apps_dir)], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, check=False)
+        try:
+            subprocess.run([exe, str(s.apps_dir)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=False, timeout=15)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
 
 
 def pin_app(s: Settings, app: App, nogpu: bool = False, cli_name: str | None = None,
-            explicit: bool = False) -> list[str]:
+            explicit: bool = False, refresh_db: bool = True) -> list[str]:
+    if app.terminal:
+        raise PrxError(f"{app.desktop_id} is Terminal=true; prx-apps does not pin terminal-only apps")
     notices: list[str] = []
     desk = s.apps_dir / f"prx-app-{app.slug}.desktop"
-    old = read_meta(desk) if desk.exists() or desk.is_symlink() else None
-    if (desk.exists() or desk.is_symlink()) and (old is None or old.get("PRX-Source-Id") != app.desktop_id):
-        raise PrxError(f"{desk} exists and is not a prx-apps entry for {app.desktop_id}; not overwriting")
+    exists = desk.exists() or desk.is_symlink()
+    old = read_meta(desk) if exists else None
+    if exists:
+        if old is None:
+            raise PrxError(f"{desk} exists and is not a prx-apps entry; not overwriting")
+        if old.get("PRX-Source-Id") != app.desktop_id:
+            raise PrxError(f"{desk.name} is already pinned for {old.get('PRX-Source-Id', '?')} "
+                           f"(same slug as {app.desktop_id}); not overwriting")
+        owner = old.get("PRX-Distro", s.distro)
+        if owner != s.distro:
+            raise PrxError(f"{app.desktop_id} is already pinned from distro {owner!r}; unpin it first "
+                           f"(prx-apps unpin {app.slug} --distro {owner})")
     old_cli = (old or {}).get("PRX-Cli-Name", "")
 
     cli = choose_cli(s, app, cli_name or old_cli, explicit)
@@ -553,25 +690,24 @@ def pin_app(s: Settings, app: App, nogpu: bool = False, cli_name: str | None = N
     if icon_src is not None:
         s.icons_dir.mkdir(parents=True, exist_ok=True)
         icon_dst = s.icons_dir / f"prx-app-{app.slug}{icon_src.suffix}"
-        shutil.copyfile(icon_src, icon_dst)
+        copy_atomic(icon_src, icon_dst)
     else:
         notices.append(f"icon not found for {app.desktop_id}; using a generic icon")
 
     s.apps_dir.mkdir(parents=True, exist_ok=True)
-    desk.write_text(desktop_text(s, app, nogpu, cli or "", icon_dst), encoding="utf-8")
-    os.chmod(desk, 0o644)
+    write_atomic(desk, desktop_text(s, app, nogpu, cli or "", icon_dst), 0o644)
 
     if cli:
         s.bindir.mkdir(parents=True, exist_ok=True)
         cli_path = s.bindir / cli
-        cli_path.write_text(cli_text(s, app, nogpu), encoding="utf-8")
-        os.chmod(cli_path, 0o755)
+        write_atomic(cli_path, cli_text(s, app, nogpu), 0o755)
         notices.append(f"CLI shortcut: {cli_path}")
     if old_cli and old_cli != (cli or ""):
         stale = s.bindir / old_cli
-        if stale.is_file() and owned_by(stale, app.desktop_id):
+        if stale.is_file() and cli_owned(s, stale, app.desktop_id):
             stale.unlink()
-    update_db(s)
+    if refresh_db:
+        update_db(s)
     notices.insert(0, f"pinned {app.desktop_id} -> {desk.name}" + (" (no-GPU)" if nogpu else ""))
     return notices
 
@@ -579,9 +715,11 @@ def pin_app(s: Settings, app: App, nogpu: bool = False, cli_name: str | None = N
 def find_pinned(s: Settings, key: str) -> Pinned:
     k = key.strip()
     for r in read_pinned(s):
+        if r.distro != s.distro:
+            continue
         if k in (r.source_id, r.slug, r.cli_name) or r.source_id.lower() == k.lower():
             return r
-    raise PrxError(f"not pinned: {key!r}")
+    raise PrxError(f"not pinned in {s.distro!r}: {key!r}")
 
 
 def unpin(s: Settings, key: str) -> list[str]:
@@ -590,7 +728,7 @@ def unpin(s: Settings, key: str) -> list[str]:
     rec.path.unlink()
     if rec.cli_name:
         cli_path = s.bindir / rec.cli_name
-        if cli_path.is_file() and owned_by(cli_path, rec.source_id):
+        if cli_path.is_file() and cli_owned(s, cli_path, rec.source_id):
             cli_path.unlink()
         elif cli_path.exists() or cli_path.is_symlink():
             notices.append(f"kept {cli_path} (not created by prx-apps)")
@@ -600,6 +738,7 @@ def unpin(s: Settings, key: str) -> list[str]:
 
 
 def sync(s: Settings) -> list[str]:
+    """Regenerate the pinned entries of this container. The caller refreshes the desktop database."""
     notices: list[str] = []
     apps = {a.desktop_id: a for a in scan_apps(s)}
     for rec in read_pinned(s):
@@ -609,22 +748,54 @@ def sync(s: Settings) -> list[str]:
         if app is None:
             notices.append(f"{rec.source_id}: not found in {s.distro}; left as is")
             continue
+        try:
+            notices += pin_app(s, app, nogpu=rec.nogpu, cli_name=rec.cli_name or None, refresh_db=False)
+        except PrxError as e:
+            notices.append(f"{rec.source_id}: {e}; left as is")
+            continue
         new_desk = s.apps_dir / f"prx-app-{app.slug}.desktop"
-        notices += pin_app(s, app, nogpu=rec.nogpu, cli_name=rec.cli_name or None)
-        if rec.path != new_desk and rec.path.exists():
-            rec.path.unlink()  # slug changed; drop the old generated entry
+        if rec.path != new_desk:
+            # The slug changed: drop the old generated entry and the icon copied under the old slug.
+            if rec.path.is_symlink() or rec.path.is_file():
+                rec.path.unlink()
+            remove_icon_files(s, rec.slug)
     if not notices:
         notices.append("nothing pinned")
     return notices
 
 
-def launch(s: Settings, app: App, nogpu: bool, extra: list[str] | None = None) -> subprocess.Popen:
+def launch(s: Settings, app: App, nogpu: bool, extra: list[str] | None = None):
+    """Start the app through prx-run, detached. Returns (process, stderr file); see launch_error."""
     if not (s.prx_run.is_file() and os.access(s.prx_run, os.X_OK)):
         raise PrxError(f"prx-run not found or not executable: {s.prx_run}")
-    argv = [str(s.prx_run), "--distro", s.distro] + (["--nogpu"] if nogpu else [])
-    argv += ["--"] + app.cmd + list(extra or [])
-    return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    argv = run_prefix(s, nogpu, app.workdir) + app.cmd + list(extra or [])
+    errf = tempfile.TemporaryFile()
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=errf, start_new_session=True, close_fds=True)
+    except OSError:
+        errf.close()
+        raise
+    return proc, errf
+
+
+def launch_error(proc: subprocess.Popen, errf, wait: float = LAUNCH_WAIT) -> str | None:
+    """Give a fresh launch a moment to fail. None while it runs or exits 0; otherwise the reason,
+    quoting the last line that prx-run wrote to stderr."""
+    try:
+        rc = proc.wait(timeout=wait)
+    except subprocess.TimeoutExpired:
+        errf.close()  # the child keeps its own copy of the descriptor
+        return None
+    try:
+        errf.seek(0)
+        text = errf.read().decode("utf-8", "replace")
+    finally:
+        errf.close()
+    if rc == 0:
+        return None
+    tail = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip()), "")
+    return f"exited with status {rc}" + (f": {tail}" if tail else "")
 
 
 # ---------------------------------------------------------------- CLI
@@ -662,7 +833,10 @@ def cmd_unpin(s: Settings, args: argparse.Namespace) -> int:
 
 def cmd_run(s: Settings, args: argparse.Namespace, extra: list[str]) -> int:
     app = find_app(scan_apps(s), args.target, s.distro)
-    launch(s, app, args.nogpu, extra)
+    proc, errf = launch(s, app, args.nogpu, extra)
+    err = launch_error(proc, errf)
+    if err:
+        raise PrxError(f"{app.desktop_id} did not start: {err}")
     print(f"started {app.desktop_id} in {s.distro}")
     return 0
 
@@ -670,6 +844,7 @@ def cmd_run(s: Settings, args: argparse.Namespace, extra: list[str]) -> int:
 def cmd_sync(s: Settings, args: argparse.Namespace) -> int:
     for line in sync(s):
         print(line)
+    update_db(s)  # once, after every pinned entry has been written
     return 0
 
 
@@ -745,10 +920,16 @@ class Tui:
         if app is None:
             return
         try:
-            self.children.append(launch(self.s, app, self.nogpu(app)))
-            self.msg = f"started {app.desktop_id}"
+            proc, errf = launch(self.s, app, self.nogpu(app))
+            err = launch_error(proc, errf)
         except (PrxError, OSError) as e:
             self.msg = str(e)
+            return
+        if err:
+            self.msg = f"{app.desktop_id} did not start: {err}"
+        else:
+            self.children.append(proc)
+            self.msg = f"started {app.desktop_id}"
 
     def do_pin(self) -> None:
         app = self.current()
@@ -982,7 +1163,7 @@ def build_parser() -> argparse.ArgumentParser:
                     "Without a subcommand, opens the TUI.",
         epilog="Run 'run' with extra guest arguments after '--'.",
     )
-    p.add_argument("--distro", dest="distro_top", help="container name (default: $PRX_APP_DISTRO or debian)")
+    p.add_argument("--distro", dest="distro_top", help=f"container name (default: $PRX_APP_DISTRO or {DEFAULT_DISTRO})")
     sub = p.add_subparsers(dest="cmd")
 
     lp = sub.add_parser("list", help="list guest apps")
@@ -1018,6 +1199,10 @@ def main(argv: list[str] | None = None) -> int:
         extra = argv[i + 1:]
         argv = argv[:i]
     args = build_parser().parse_args(argv)
+    if os.environ.get("PRX_ROOTFS") or os.environ.get("PRX_SESSION"):
+        print("prx-apps: refusing to run inside a prx container (PRX_ROOTFS/PRX_SESSION is set)",
+              file=sys.stderr)
+        return 1
     try:
         locale.setlocale(locale.LC_ALL, "")
     except locale.Error:
