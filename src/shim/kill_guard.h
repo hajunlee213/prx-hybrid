@@ -261,7 +261,10 @@ static void kg_report(const char*call, long arg, long sig) {
         logpid = pid;
         nlog = 0;
     }
-    seq = __atomic_add_fetch(&nlog, 1, __ATOMIC_RELAXED);
+    /* Plain relaxed load/store instead of __atomic_add_fetch: with aarch64 outline atomics
+       that emits __aarch64_ldadd4_relax from libgcc, which the -nostdlib shim cannot resolve. */
+    seq = __atomic_load_n(&nlog, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&nlog, (int) seq, __ATOMIC_RELAXED);
     if (seq > KG_LOG_MAX) return;
     n += kg_put(line + n, "prx: blocked ");
     n += kg_put(line + n, call);
