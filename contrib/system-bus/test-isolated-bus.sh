@@ -15,6 +15,9 @@ fail() { echo "FAIL: $*"; fails=$((fails + 1)); }
 # mkconf FILE LISTEN_SOCKET PIDFILE HELPER [local]: a system bus config like the stock system.conf, with
 # the local include (system-local.conf) only when the 5th argument is "local".
 mkconf() {
+  # With "local" the <servicehelper> comes only from system-local.conf, so the check below proves that file works.
+  helper_xml="  <servicehelper>$4</servicehelper>"
+  if [ "${5:-}" = local ]; then helper_xml=""; fi
   {
     cat <<XML
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
@@ -22,7 +25,7 @@ mkconf() {
 <busconfig>
   <type>system</type>
   <standard_system_servicedirs/>
-  <servicehelper>$4</servicehelper>
+$helper_xml
   <pidfile>$3</pidfile>
   <auth>EXTERNAL</auth>
   <listen>unix:path=$2</listen>

@@ -126,8 +126,8 @@ if printf '%s' "$tcmd" | grep -q -- '--prx-escape'; then bad "auto: tracer has -
 else ok "auto: tracer cmdline has no --prx-escape"; fi
 if printf '%s\n' "$out" | grep -qx 'LD_PRELOAD false' && printf '%s\n' "$out" | grep -qx 'PROOT_TMP_DIR true'; then ok "auto: LD_PRELOAD unset, PROOT_TMP_DIR set"
 else bad "auto: environment (LD_PRELOAD / PROOT_TMP_DIR)"; printf '%s\n' "$out" | sed 's/^/       /'; fi
-if printf '%s\n' "$out" | grep -qx 'OS_ID ID=debian'; then ok "auto: os-release is the guest's (ID=debian)"
-else bad "auto: os-release is not ID=debian"; printf '%s\n' "$out" | sed 's/^/       /'; fi
+if printf '%s\n' "$out" | grep -qxF "OS_ID ID=$NAME"; then ok "auto: os-release is the guest's (ID=$NAME)"
+else bad "auto: os-release is not ID=$NAME"; printf '%s\n' "$out" | sed 's/^/       /'; fi
 if [ "$rc" = 0 ]; then ok "auto: exit status 0"; else bad "auto: exit status $rc"; printf '%s\n' "$out" | sed 's/^/       /'; fi
 
 # 3. negative control: the same program on the plain shim (PRX_PROOT_SKIP names its guest path): not traced
@@ -152,7 +152,7 @@ else
       tcmd="$(printf '%s\n' "$out" | sed -n 's/^TRACER_CMD //p' | head -n 1)"
       if [ -n "$tp" ] && [ "$tp" != 0 ] && printf '%s' "$tcmd" | grep -q -- '--prx-escape'; then ok "static Go: traced by proot --prx-escape"
       else bad "static Go: no proot --prx-escape tracer (TracerPid=$tp)"; printf '%s\n' "$out" | sed 's/^/       /'; fi
-      if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -qx 'OS_ID ID=debian'; then ok "static Go: exit 0, os-release ID=debian"
+      if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -qxF "OS_ID ID=$NAME"; then ok "static Go: exit 0, os-release ID=$NAME"
       else bad "static Go: exit $rc or os-release"; printf '%s\n' "$out" | sed 's/^/       /'; fi
     else bad "static Go build has a PT_INTERP"; fi
   fi

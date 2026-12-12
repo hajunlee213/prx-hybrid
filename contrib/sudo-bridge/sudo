@@ -35,8 +35,12 @@ keep=0
 login=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -n) shift ;;
-    -E) keep=1; shift ;;
+    -[nE]*)  # -n, -E and combined clusters of them (-nE, -En); any other letter in the cluster is unsupported
+      case "${1#-}" in
+        *[!nE]*) unsupported "$1" ;;
+      esac
+      case "$1" in *E*) keep=1 ;; esac
+      shift ;;
     -u)
       [ "$#" -ge 2 ] || { echo "sudo (prx bridge): -u needs a user name" >&2; exit 1; }
       case "$2" in

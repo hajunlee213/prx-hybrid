@@ -31,13 +31,15 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/runtime-limits-e2e.XXXXXX")" || skip "cannot 
 cleanup() { rm -f "$work/cap"; rmdir "$work" 2>/dev/null || true; }
 trap cleanup EXIT
 
-# run: one prx login into the guest, output captured to a file in the temp dir, each call wrapped in timeout 60
+# run: one prx login into the guest, output captured to a file in the temp dir. The outer timeout is above
+# R4's own `timeout 45 pkcon` plus the login start-up, so it cannot cut R4 short.
+RUN_TIMEOUT=120
 run() {
-  timeout 60 "$PRX" login "$NAME" "$@" >"$work/cap" 2>&1; local rc=$?
+  timeout "$RUN_TIMEOUT" "$PRX" login "$NAME" "$@" >"$work/cap" 2>&1; local rc=$?
   cat "$work/cap"; return "$rc"
 }
 # body: the output without the marker lines, for the failure report
-body() { printf '%s\n' "$1" | grep -v -E '^(TRACER=|SUDO_RC=|SOCK=|CALL_RC=|PKCON_RC=|HAVE |NO )' ; }
+body() { printf '%s\n' "$1" | grep -v -E '^(TRACER=|SUDO_RC=|SUDO_UID=|SOCK=|CALL_RC=|PKCON_RC=|HAVE |NO )' ; }
 # show: first 2 lines of the failure output, indented
 show() {
   local b; b="$(body "$1" | head -n 2)"
@@ -87,12 +89,12 @@ else
   fi
   r2='t=; while IFS= read -r l; do case $l in TracerPid:*) t=${l#TracerPid:};; esac; done < /proc/self/status
 t=${t//[[:space:]]/}; echo "TRACER=$t"
-o=$(sudo -n id -u 2>&1); echo "SUDO_RC=$?"; echo "$o"'
+o=$(sudo -n id -u 2>&1); echo "SUDO_RC=$?"; echo "SUDO_UID=$o"; echo "$o"'
   if [ "$bridge" = 1 ]; then r2='PATH=/tmp/sbin:$PATH; '"$r2"; fi
   out="$(run --no-root-id -e PRX_PROOT_FORCE=/usr/bin/bash ${bargs[@]+"${bargs[@]}"} -- /usr/bin/bash -c "$r2")"; rc=$?
   tr="$(printf '%s\n' "$out" | sed -n 's/^TRACER=//p' | head -n 1)"
   src="$(printf '%s\n' "$out" | sed -n 's/^SUDO_RC=//p' | head -n 1)"
-  suid="$(printf '%s\n' "$out" | sed -n '/^SUDO_RC=/{n;p;}' | head -n 1)"
+  suid="$(printf '%s\n' "$out" | sed -n 's/^SUDO_UID=//p' | head -n 1)"
   if [ -z "$tr" ]; then bad "R2 proot: no TRACER line (rc=$rc)"; show "$out"
   elif [ "$tr" = 0 ]; then skipc "R2 proot: bash not traced (TracerPid 0), no proot route here"
   elif [ "$bridge" = 1 ]; then

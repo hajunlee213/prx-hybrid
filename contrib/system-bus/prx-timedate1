@@ -24,6 +24,9 @@ DBUS_OBJ = "/org/freedesktop/DBus"
 IDLE_SECS = 60
 DENIED = "Managed by host Android / puland"
 ERR_DENIED = "org.freedesktop.DBus.Error.AccessDenied"
+# interfaces served on OBJ that have no properties: GetAll on them is an empty dict, not an error
+PROPERTY_LESS_IFACES = {"org.freedesktop.DBus.Introspectable", "org.freedesktop.DBus.Properties"}
+MAX_MSG = 1 << 27  # the bus's own default limit for a message (header or body)
 
 INTROSPECT_XML = """<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
@@ -215,17 +218,27 @@ def build(mtype, serial, fields, body_sig="", body=()):
     return bytes(hdr + body_buf)
 
 
-def parse_one(buf):
-    """Parse one message from the front of buf. Returns (msg, bytes_used) or (None, 0)."""
+def frame_len(buf):
+    """Size of the message at the front of buf, from its fixed header alone. None until 16 bytes are there."""
     if len(buf) < 16:
-        return None, 0
+        return None
     e = "<" if buf[0] == 0x6C else ">"
-    body_len, serial, hlen = struct.unpack_from(e + "III", buf, 4)
+    body_len, _serial, hlen = struct.unpack_from(e + "III", buf, 4)
+    if hlen > MAX_MSG or body_len > MAX_MSG:
+        raise ValueError("message too large")
     body_start = 16 + hlen
     body_start += (-body_start) % 8
-    total = body_start + body_len
-    if len(buf) < total:
+    return body_start + body_len
+
+
+def parse_one(buf):
+    """Parse one message from the front of buf. Returns (msg, bytes_used) or (None, 0)."""
+    total = frame_len(buf)
+    if total is None or len(buf) < total:
         return None, 0
+    e = "<" if buf[0] == 0x6C else ">"
+    body_len, serial, _ = struct.unpack_from(e + "III", buf, 4)
+    body_start = total - body_len
     data = bytes(buf[:total])
     header, _ = dec(data, e, 12, "a(yv)")
     fields = {code: v[1] for code, v in header}
@@ -278,7 +291,21 @@ class Bus:
                 raise EOFError("bus closed")
             self.buf += chunk
         while True:
-            msg, used = parse_one(self.buf)
+            try:
+                msg, used = parse_one(self.buf)
+            except (ValueError, IndexError, KeyError, struct.error) as exc:
+                # The framing (length fields) of a complete message was valid, so skip exactly that message and
+                # keep the ones behind it. If even the framing is unusable, the boundaries are lost: drop the buffer.
+                try:
+                    size = frame_len(self.buf)
+                except ValueError:
+                    size = None
+                print("prx-timedate1: dropped a malformed D-Bus message: %s" % exc, file=sys.stderr)
+                if size is None:
+                    self.buf.clear()
+                    break
+                del self.buf[:size]
+                continue
             if msg is None:
                 break
             del self.buf[:used]
@@ -327,23 +354,29 @@ def timezone():
         target = ""
     if "zoneinfo/" in target:
         return target.split("zoneinfo/", 1)[1]
-    return "Asia/Seoul"
+    return "UTC"  # the guest does not say which zone it is in: do not guess a host's zone
 
 
 def now_usec():
     return time.time_ns() // 1000
 
 
+# name -> (signature, getter). A getter runs only when its property is asked for, so a Get of one property
+# does not read /etc/timezone or the clock for the others. The lambdas look the functions up at call time.
+PROPS = {
+    "Timezone": ("s", lambda: timezone()),
+    "LocalRTC": ("b", lambda: False),
+    "CanNTP": ("b", lambda: False),
+    "NTP": ("b", lambda: False),
+    "NTPSynchronized": ("b", lambda: False),
+    "TimeUSec": ("t", lambda: now_usec()),
+    "RTCTimeUSec": ("t", lambda: now_usec()),
+}
+
+
 def properties():
-    return {
-        "Timezone": ("s", timezone()),
-        "LocalRTC": ("b", False),
-        "CanNTP": ("b", False),
-        "NTP": ("b", False),
-        "NTPSynchronized": ("b", False),
-        "TimeUSec": ("t", now_usec()),
-        "RTCTimeUSec": ("t", now_usec()),
-    }
+    """All properties, for GetAll: name -> (signature, value)."""
+    return {name: (sig, get()) for name, (sig, get) in PROPS.items()}
 
 
 def list_timezones():
@@ -404,12 +437,17 @@ def dispatch(bus, m):
         if member == "Get":
             if args[0] != IFACE:
                 return fail("org.freedesktop.DBus.Error.UnknownInterface", args[0])
-            props = properties()
-            if args[1] not in props:
+            if args[1] not in PROPS:
                 return fail("org.freedesktop.DBus.Error.UnknownProperty", args[1])
-            return ok("v", [props[args[1]]])
+            sig, get = PROPS[args[1]]
+            return ok("v", [(sig, get())])
         if member == "GetAll":
-            props = properties() if args[0] == IFACE else {}
+            if args[0] == IFACE:
+                props = properties()
+            elif args[0] in PROPERTY_LESS_IFACES:
+                props = {}
+            else:
+                return fail("org.freedesktop.DBus.Error.UnknownInterface", args[0])
             return ok("a{sv}", [list(props.items())])
         if member == "Set":
             return fail(ERR_DENIED, DENIED)
@@ -443,32 +481,44 @@ def socket_path(addr):
 
 
 def main():
-    bus = Bus(socket_path(bus_address()))
-    bus.call(DBUS, DBUS_OBJ, DBUS, "Hello")
-    rep = bus.call(DBUS, DBUS_OBJ, DBUS, "RequestName", "su", [BUS_NAME, 0])
+    # Startup failures exit 1, including a timeout or a bus that closes during auth (EOF there is not a normal end).
+    try:
+        bus = Bus(socket_path(bus_address()))
+        bus.call(DBUS, DBUS_OBJ, DBUS, "Hello")
+        rep = bus.call(DBUS, DBUS_OBJ, DBUS, "RequestName", "su", [BUS_NAME, 0])
+    except TimeoutError as exc:
+        print("prx-timedate1: timed out starting on the system bus: %s" % exc, file=sys.stderr)
+        return 1
+    except (OSError, EOFError, RuntimeError, ValueError) as exc:
+        print("prx-timedate1: cannot start on the system bus: %s" % exc, file=sys.stderr)
+        return 1
     if rep["type"] != 2 or not rep["args"] or rep["args"][0] != 1:
         print("prx-timedate1: cannot own %s: %r" % (BUS_NAME, rep["args"]), file=sys.stderr)
         return 1
     last = time.monotonic()
-    while True:
-        for m in bus.read_messages(1.0):
-            if m["type"] != 1:
-                continue
-            last = time.monotonic()
-            try:
-                out = dispatch(bus, m)
-            except Exception as exc:  # keep serving; report the failure to the caller
-                out = error(bus, "org.freedesktop.DBus.Error.Failed", m["serial"],
-                            m["fields"].get(7, ""), "prx-timedate1: %s" % exc)
-            if out:
-                bus.sock.sendall(out)
-        if time.monotonic() - last > IDLE_SECS:
-            return 0
+    try:
+        while True:
+            for m in bus.read_messages(1.0):
+                if m["type"] != 1:
+                    continue
+                last = time.monotonic()
+                try:
+                    out = dispatch(bus, m)
+                except Exception as exc:  # keep serving; report the failure to the caller
+                    out = error(bus, "org.freedesktop.DBus.Error.Failed", m["serial"],
+                                m["fields"].get(7, ""), "prx-timedate1: %s" % exc)
+                if out:
+                    bus.sock.sendall(out)
+            if time.monotonic() - last > IDLE_SECS:
+                return 0
+    except EOFError as exc:
+        # the bus closed the connection: a normal end, the bus starts this service again on the next call
+        print("prx-timedate1: bus connection ended: %s" % exc, file=sys.stderr)
+        return 0
+    except OSError as exc:
+        print("prx-timedate1: bus connection failed: %s" % exc, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except (EOFError, OSError) as exc:
-        print("prx-timedate1: bus connection ended: %s" % exc, file=sys.stderr)
-        sys.exit(0)
+    sys.exit(main())

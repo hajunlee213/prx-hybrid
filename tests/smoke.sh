@@ -7,6 +7,15 @@ set -eu
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 T="$HERE/tests/.tmp"
 rm -rf "$T"; mkdir -p "$T/home"
+# on exit (also after a failed check): stop the sleep helpers this run started, then the scratch dir.
+# A pid is cleared as soon as the script has reaped it, so a reused pid is never signalled.
+cleanup() {
+  for p in "${KG_ALIVE:-}" "${KG_D:-}"; do
+    if [ -n "$p" ]; then kill -KILL "$p" 2>/dev/null || true; fi
+  done
+  rm -rf "$T"
+}
+trap cleanup EXIT
 if [ -x /usr/bin/env ]; then
   PRX="$HERE/prx"
 else
@@ -22,8 +31,9 @@ export XDG_CONFIG_HOME="$T/xdg"
 unset PRX_KEEP PRX_QEMU PRX_PROOT PRX_PROOT_FORCE PRX_PROOT_SKIP PROOT_TMP_DIR PRX_PROOT_ESCAPE
 unset PRX_RAWSYS PRX_RAWSYS_PRESET PRX_SVCPATCH PRX_SVCPATCH_DEBUG
 unset PRX_CHROMIUM_COMPAT PRX_CHROMIUM_FLAGS PRX_VIRT_DRM PRX_VIRT_DRM_DRIVER
-pass=0
+pass=0 skp=0
 ok()   { pass=$((pass+1)); echo "ok   - $1"; }
+skip() { skp=$((skp+1)); echo "skip - $1"; }
 fail() { echo "FAIL - $1" >&2; exit 1; }
 
 bash -n "$PRX" && ok "bash -n prx"
@@ -169,9 +179,9 @@ else
   cat "$T/kg.out" "$T/kg.err" >&2; fail "kill_guard (host side): pid, group and hook rules, PRX_ALLOW_KILL_ALL, raw syscalls"
 fi
 kill -0 "$KG_ALIVE" 2>/dev/null && ok "kill_guard (host side): the victim process is still alive" || fail "kill_guard (host side): the victim process was signalled"
-kill -KILL "$KG_ALIVE" 2>/dev/null || true; wait "$KG_ALIVE" 2>/dev/null || true
+kill -KILL "$KG_ALIVE" 2>/dev/null || true; wait "$KG_ALIVE" 2>/dev/null || true; KG_ALIVE=""
 else
-  ok "shim_unit: skipped (non-glibc host libc)"
+  skip "shim_unit: skipped (non-glibc host libc)"
 fi
 
 # rootfs symlinks must not redirect writes to the host
@@ -249,7 +259,7 @@ ln -s ../data/pw "$T/fsl2/etc/passwd"
 [ "$(env -i PRX_ROOTFS="$T/fsl" PRX_SHIM="$SHIMSO" LD_PRELOAD="$SHIMSO" "$T/pw" hostonly)" = "(null)" ] && ok "absolute /etc/passwd symlink cannot reach host files" || fail "absolute /etc/passwd symlink cannot reach host files"
 [ "$(env -i PRX_ROOTFS="$T/fsl2" PRX_SHIM="$SHIMSO" LD_PRELOAD="$SHIMSO" "$T/pw" insider)" = "insider" ] && ok "relative /etc/passwd symlink inside the rootfs works" || fail "relative /etc/passwd symlink inside the rootfs works"
 else
-ok "shim: host LD_PRELOAD tests skipped (non-glibc host libc)"
+skip "shim: host LD_PRELOAD tests skipped (non-glibc host libc)"
 fi
 # ldpatch writes atomically: no temp file is left behind, also on failure
 LDP="$HOME/.local/share/prx/lib/ldpatch"
@@ -285,8 +295,8 @@ if grep -q 'Guest shim built' "$T/e386"; then
 grep -q 'ld-linux.so.2 --library-path' "$T/o386" && grep -q 'i386-linux-gnu' "$T/o386" && ok "i386 guest launched through qemu with its own loader" || fail "i386 guest launched through qemu with its own loader"
 grep -q 'SETENV: LD_PRELOAD=.*libprx-i386.so' "$T/o386" && ok "i386 shim preloaded via QEMU_SET_ENV" || fail "i386 shim preloaded via QEMU_SET_ENV"
 if command -v file >/dev/null 2>&1; then file -L "$HOME/.local/share/prx/lib/libprx-i386.so" | grep -qE 'ELF 32-bit.*(80386|i386)' && ok "i386 shim is an ELF32 Intel 80386 object" || fail "i386 shim is an ELF32 Intel 80386 object"; fi
-else ok "i386 shim build skipped (no 32-bit capable compiler)"; fi
-else grep -q 'Cross-compiling the shim for i386 needs' "$T/e386" && ok "i386 shim build skipped (no 32-bit capable compiler)" || fail "i386 login with stub qemu"; fi
+else skip "i386 shim build skipped (no 32-bit capable compiler)"; fi
+else grep -q 'Cross-compiling the shim for i386 needs' "$T/e386" && skip "i386 shim build skipped (no 32-bit capable compiler)" || fail "i386 login with stub qemu"; fi
 "$PRX" remove i3 >/dev/null 2>&1
 # raw i386 syscall layer, run natively (needs gcc -m32 and a kernel that runs 32-bit binaries)
 r386=skip
@@ -296,7 +306,7 @@ fi
 case "$r386" in
 *"RESULT PASS"*) ok "i386 shim: syscalls, stat64/time64 layout, pread64, 64-bit div" ;;
 *"RESULT FAIL"*|*FAIL*) echo "$r386" >&2; fail "i386 shim native test" ;;
-*) ok "i386 shim native test skipped (no gcc -m32 or no 32-bit execution)" ;;
+*) skip "i386 shim native test skipped (no gcc -m32 or no 32-bit execution)" ;;
 esac
 
 # shim: libc calls that read config files internally must see the guest's files
@@ -309,7 +319,7 @@ if "$CCB" -w -o "$T/shim_fs" "$HERE/tests/shim_fs.c" 2>"$T/err"; then
 env -i PRX_ROOTFS="$FR" PRX_SHIM="$SHIMSO" PRX_SECCOMP=0 LD_PRELOAD="$SHIMSO" "$T/shim_fs" "$FR" && ok "shim: services/protocols, hosts_r, shm_open, mkostemps, ftok, setmntent, scandirat use the guest's files" || fail "shim: guest file lookups (status $?)"
 else cat "$T/err" >&2; fail "shim_fs test compiles"; fi
 else
-ok "shim_fs: skipped (non-glibc host libc)"
+skip "shim_fs: skipped (non-glibc host libc)"
 fi
 
 # watcher: event-driven pipe EOF, zero polling, zero FD leak, SIGKILL reap, concurrent isolation, PRX_KEEP=1
@@ -717,7 +727,7 @@ reap_report() {  # MSG
   case "$reap_res" in
   ok)   ok "$1" ;;
   fail) fail "$1" ;;
-  *)    ok "prx_reap tracer/tracee: skipped (no C compiler or ptrace attach not permitted)" ;;
+  *)    skip "prx_reap tracer/tracee: skipped (no C compiler or ptrace attach not permitted)" ;;
   esac
 }
 have_tracer=0
@@ -851,7 +861,7 @@ rm -f "$EDUMP"
 esc_run PRX_PROOT_ESCAPE=1 PRX_LOADER= -- 'exec /opt/prx-esc/static-x' || true
 if [ -f "$EDUMP" ] && grep -q "^ENV PRX_ESC_LOADER=$ESC_GR/.*ld-linux" "$EDUMP"; then ok "escape loader falls back to the trampoline's PT_INTERP"; else fail "escape loader falls back to the trampoline's PT_INTERP"; fi
 else
-ok "proot escape, shim side: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
+skip "proot escape, shim side: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
 fi
 
 # ---- issue #3: generic app compatibility (/proc/self/exe, libpath cache, Chromium layer, $ORIGIN) -------------
@@ -975,7 +985,7 @@ iss_run 'sleep 100 & c=$!; kill -TERM $c 2>&1; echo rc=$?' > "$IG/kg4" 2>&1 || t
 if grep -qxF 'rc=0' "$IG/kg4"; then ok "kill_guard: the guest's own child is signalled"; else cat "$IG/kg4" >&2; fail "kill_guard: the guest's own child is signalled"; fi
 iss_run 'kill -0 -1 2>&1; echo rc=$?' PRX_ALLOW_KILL_ALL=1 > "$IG/kg5" 2>&1 || true
 if grep -qxF 'rc=0' "$IG/kg5"; then ok "kill_guard: PRX_ALLOW_KILL_ALL=1 allows kill -0 -1"; else cat "$IG/kg5" >&2; fail "kill_guard: PRX_ALLOW_KILL_ALL=1 allows kill -0 -1"; fi
-kill -KILL "$KG_D" 2>/dev/null || true; wait "$KG_D" 2>/dev/null || true
+kill -KILL "$KG_D" 2>/dev/null || true; wait "$KG_D" 2>/dev/null || true; KG_D=""
 # non-interactive login (stdin is a pipe, no terminal): the guest leads its own session and process group, the stdin
 # pipe reaches it and its exit status comes back. The guest is a small probe that prints its ids, copies stdin, exits 7.
 PG_N=iss-pg; PG_T="$IG/pg"
@@ -1040,7 +1050,7 @@ else
   cat "$IG/cc.err" >&2; fail "login, non-interactive: build or install the pgid probe"
 fi
 else
-ok "issue3 checks: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
+skip "issue3 checks: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
 fi
 
 # shim: /proc/sys/kernel/overflowuid and overflowgid read 65534 when the host denies them (bwrap reads them for its uid map)
@@ -1061,7 +1071,7 @@ ov_out="$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/b
   "$OV_PL" --library-path "$OV_LP" "$OV_GR/usr/bin/bash" -c 'read -r u < /proc/sys/kernel/overflowuid && read -r g < /proc/sys/kernel/overflowgid && echo "uid=$u gid=$g"' 2>&1 || true)"
 if [ "$ov_out" = "uid=65534 gid=65534" ]; then ok "shim: guest reads overflowuid and overflowgid as 65534"; else echo "$ov_out" >&2; fail "shim: guest reads overflowuid and overflowgid as 65534"; fi
 else
-ok "overflowuid/overflowgid guest check: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
+skip "overflowuid/overflowgid guest check: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
 fi
 
 # ---- issue #5 part 1: virtual DRM render node (PRX_VIRT_DRM, src/shim/drm_virt.h) ---------------------------------
@@ -1078,7 +1088,7 @@ if [ -f "$SHIMSO" ] && command -v nm >/dev/null 2>&1; then
   done
   if [ "$vd_ok" = 1 ] && grep -qa PRX_VIRT_DRM_DRIVER "$SHIMSO"; then ok "PRX_VIRT_DRM: ioctl, mmap, mmap64 exported on aarch64 only"; else fail "PRX_VIRT_DRM: ioctl, mmap, mmap64 exported on aarch64 only"; fi
 else
-  ok "PRX_VIRT_DRM symbol check: skipped (no shim or no nm)"
+  skip "PRX_VIRT_DRM symbol check: skipped (no shim or no nm)"
 fi
 # the launch passes PRX_VIRT_DRM and PRX_VIRT_DRM_DRIVER from the caller, and nothing when they are unset
 w="$(PRX_VIRT_DRM=1 PRX_VIRT_DRM_DRIVER=kgsl nlaunch pn "$T/mock/proot-plain")"
@@ -1103,7 +1113,7 @@ vd_out="$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/b
   'c=n; [ -c /dev/dri/renderD128 ] && c=y; s=n; [ /sys/dev/char/226:128/subsystem -ef /sys/bus/platform ] && s=y; echo "chr=$c subsystem=$s"' 2>&1 || true)"
 if [ "$vd_out" = "chr=y subsystem=y" ]; then ok "PRX_VIRT_DRM: guest sees /dev/dri/renderD128 as a character device and its sysfs bus link"; else echo "$vd_out" >&2; fail "PRX_VIRT_DRM: guest sees /dev/dri/renderD128 as a character device and its sysfs bus link"; fi
 else
-ok "PRX_VIRT_DRM guest check: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
+skip "PRX_VIRT_DRM guest check: skipped (set PRX_TEST_GLIBC_ROOTFS to a glibc rootfs to run)"
 fi
 
 "$PRX" remove pn >/dev/null 2>&1 || true
@@ -1112,5 +1122,4 @@ fi
 "$PRX" remove t1 >/dev/null 2>&1 && "$PRX" remove t2 >/dev/null 2>&1
 [ "$("$PRX" list)" = "(no rootfs installed yet)" ] || [ -z "$("$PRX" list | grep -E '^t[12]$')" ] && ok "remove"
 
-rm -rf "$T"
-echo "all $pass checks passed"
+echo "all $pass checks passed, $skp skipped"

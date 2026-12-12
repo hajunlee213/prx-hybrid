@@ -61,10 +61,27 @@ Guest (`sudo` and `prx-sudo-client`):
 - `SUDO_BRIDGE_CLIENT`: client path used by the wrapper (default `/usr/local/lib/prx-sudo/prx-sudo-client`).
 - `SUDO_BRIDGE_CONTAINER`: prx login name (default `debian`).
 
+## Protocol
+
+One connection per command, between `prx-sudo-client` and `prx-sudo-daemon`:
+
+- client to daemon: a 4-byte big-endian length and a JSON body (`v`, `argv`, `cwd`, `env`, `container`, `keep_env`),
+  sent in one message with SCM_RIGHTS carrying fds 0, 1 and 2. The body may be at most 1 MiB.
+- client to daemon, while the command runs: lines `{"signal": N}` for N in SIGINT, SIGTERM, SIGHUP, SIGQUIT.
+- daemon to client: exactly one JSON line, then the daemon closes the connection. It is `{"exit": code}`, with
+  `code` = 128+signal when the command was killed by a signal. A request the daemon refuses or cannot start gives
+  `{"exit": 1, "error": "..."}` in the same line. The `error` key is present only on these failures (bad request,
+  `daemon busy`, `cannot start prx`). If the client went away first, the daemon sends nothing.
+
+The client prints `error` to stderr and exits with `exit`.
+
+The request must arrive within 10 seconds in total (not per read), so a slow client cannot hold a worker slot.
+
 ## Supported sudo syntax under proot
 
 `sudo [-n] [-E] [-u root|0] [--] command [args...]`, `sudo -i` or `sudo -s` without a command (runs `bash -l`).
-Anything else (for example `-g`, `-u <other user>`, `-i`/`-s` with a command) prints an error and exits 1.
+`-n` and `-E` may be combined (`-nE`, `-En`). Anything else (for example `-g`, `-u <other user>`, `-i`/`-s` with a
+command) prints an error and exits 1.
 `-n` is accepted and ignored: the bridge never asks for a password.
 
 `-E` forwards the environment except names starting with `PRX_`, `LD_` or `PROOT_`, and never PATH or HOME.

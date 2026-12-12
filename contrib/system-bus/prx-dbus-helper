@@ -17,7 +17,8 @@ f=
 for d in /usr/local/share/dbus-1/system-services /usr/share/dbus-1/system-services /lib/dbus-1/system-services; do
   for s in "$d"/*.service; do
     [ -f "$s" ] || continue
-    if grep -qx "Name=$name" "$s"; then f=$s; break 2; fi
+    # -F: the name is literal (a '.' in a bus name is not a regex wildcard); -x: the whole line must match
+    if grep -qxF "Name=$name" "$s"; then f=$s; break 2; fi
   done
 done
 [ -n "$f" ] || exit 5
@@ -32,13 +33,21 @@ esac
 [ -n "$user" ] || user=root
 bus_type=${DBUS_STARTER_BUS_TYPE:-system}
 bus_addr=${DBUS_STARTER_ADDRESS:-unix:path=/run/dbus/system_bus_socket}
-# The Exec= line is split into words on purpose (.service files have no quoting rules here).
+# The Exec= line is split into words on purpose (.service files have no quoting rules here). Globbing is off
+# while it is split, so a '*' argument is passed as written and not expanded against this directory.
+set -f
 # shellcheck disable=SC2086
+set -- $exe
+set +f
+bin=$1
+# Check the program before exec: a failed exec would end the helper with a status other than 8.
+case $bin in
+  */*) [ -x "$bin" ] || exit 8 ;;
+  *) command -v "$bin" >/dev/null 2>&1 || exit 8 ;;
+esac
 if [ "$(id -un)" = "$user" ]; then
   exec /usr/bin/env DBUS_STARTER_BUS_TYPE="$bus_type" DBUS_STARTER_ADDRESS="$bus_addr" \
-    DBUS_SYSTEM_BUS_ADDRESS="$bus_addr" $exe
+    DBUS_SYSTEM_BUS_ADDRESS="$bus_addr" "$@"
 fi
-# shellcheck disable=SC2086
 exec sudo -n -u "$user" -- /usr/bin/env DBUS_STARTER_BUS_TYPE="$bus_type" \
-  DBUS_STARTER_ADDRESS="$bus_addr" DBUS_SYSTEM_BUS_ADDRESS="$bus_addr" $exe
-exit 8
+  DBUS_STARTER_ADDRESS="$bus_addr" DBUS_SYSTEM_BUS_ADDRESS="$bus_addr" "$@"

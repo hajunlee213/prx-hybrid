@@ -98,8 +98,6 @@ def main(args):
     except OSError as exc:
         sys.stderr.write(f"sudo (prx bridge): cannot connect to {sock_path}: {exc.strerror}\n")
         return 1
-    _sock = s
-
     data = struct.pack(">I", len(body)) + body
     fds = [client_fd(i) for i in range(3)]
     try:
@@ -109,6 +107,9 @@ def main(args):
     except OSError as exc:
         sys.stderr.write(f"sudo (prx bridge): send failed: {exc.strerror}\n")
         return 1
+    # Signals may write to the socket only once the whole request is sent. Before this they are queued in
+    # _pending, so a SIGINT between connect and sendmsg cannot corrupt the length-prefixed frame.
+    _sock = s
     while _pending:
         send_signal(_pending.pop(0))
 
