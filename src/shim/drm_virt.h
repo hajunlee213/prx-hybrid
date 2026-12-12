@@ -24,6 +24,17 @@
 #define VDRM_MAJOR 226
 #define VDRM_MINOR 128
 #define VDRM_RDEV 57984           /* makedev(226, 128) */
+#define VDRM_OFF_SIZE 48          /* struct stat st_size (aarch64) */
+#define VDRM_S_IFMT 0170000
+#define VDRM_S_IFREG 0100000
+#define VDRM_S_IFCHR 0020000
+#define VDRM_S_IFDIR 0040000
+#define VDRM_S_IFIFO 0010000
+#define VDRM_S_IFBLK 0060000
+#define VDRM_S_IFSOCK 0140000
+#define VDRM_SEEK_SET 0
+#define VDRM_SEEK_CUR 1
+#define VDRM_SEEK_END 2
 
 /* uapi structs (drm.h, drm_mode.h, dma-heap.h). The aarch64 ABI: pointers are 8 bytes, __kernel_size_t is 8 bytes. */
 struct vdrm_version { int major, minor, patch; u64 name_len; char*name; u64 date_len; char*date; u64 desc_len; char*desc; };
@@ -66,31 +77,40 @@ _Static_assert(DMA_HEAP_IOCTL_ALLOC_ == 0xC0184800UL, "DMA_HEAP_IOCTL_ALLOC");
 /* per-process state. Static data starts zeroed, so every field below is valid in a new process (fork copies it). */
 static int g_vdrm_state;            /* 0 untried, 1 ready, -1 failed */
 static u64 g_vdrm_dev, g_vdrm_ino;  /* placeholder identity: st_dev, st_ino */
-static int g_vdrm_lock;             /* guards g_vbo; see vdrm_lock() */
+static u32 g_vdrm_lock;             /* owner pid, 0 = free; guards g_vbo and the build. See vdrm_lock() */
 static int g_heapfd = -1;           /* /dev/dma_heap/system, opened by the first CREATE_DUMB */
-struct vdrm_bo { int fd; u8 used; };
+static int g_vdrm_heap_failed;      /* the dma-heap open failed once: do not retry it (memfd from then on) */
+static unsigned g_vdrm_next = 0;    /* next slot to try: freed handles are not reused at once (like the kernel IDR) */
+/* refcnt counts the handles (CREATE_DUMB, PRIME_FD_TO_HANDLE) that name the slot; 0 = free slot.
+   dev/ino identify the dma-buf, so importing a buffer this table already holds returns the same handle.
+   size is the byte size (0 = unknown). */
+struct vdrm_bo { int fd; u64 size; u64 dev; u64 ino; u32 refcnt; };
 static struct vdrm_bo g_vbo[VDRM_SLOTS];
 
 /* ---- byte helpers (no unaligned loads; struct copies go through memcpy) ---- */
-/* Spinlock with load-exclusive/store-exclusive. Not __atomic_exchange_n: with outline atomics that becomes a libgcc
-   helper call (__aarch64_swp4_acq), and the -nostdlib shim cannot resolve it. Plain loads and stores are fine. */
+/* Spinlock with load-exclusive/store-exclusive, owner = this pid. Not __atomic_exchange_n or __atomic_compare_exchange_n:
+   with outline atomics those become libgcc helper calls (__aarch64_swp4_acq, __aarch64_cas4_acq), and the -nostdlib
+   shim cannot resolve them. Plain loads and stores are fine.
+   Fork: a child inherits the lock word. If the parent held the lock at fork time, the word holds the parent's pid, which
+   is not this pid: no thread of this process can hold it, so the child takes it over. A word holding this pid means a
+   sibling thread holds the lock, and we wait. */
 static void vdrm_lock(void) {
-    unsigned int old, st;
-    do {
-        st = 1;
+    u32 me = (u32) sc(N_getpid, 0, 0, 0, 0, 0, 0);
+    for (;;) {
+        u32 old, st;
         __asm__ __volatile__(
             "1: ldaxr %w0, [%2]\n"
-            "   cbnz  %w0, 2f\n"
+            "   cmp   %w0, %w3\n"
+            "   b.eq  2f\n"
             "   stxr  %w1, %w3, [%2]\n"
             "   cbnz  %w1, 1b\n"
-            "   b     3f\n"
             "2: clrex\n"
-            "3:"
-            : "=&r"(old), "+&r"(st)
-            : "r"(&g_vdrm_lock), "r"(1u)
+            : "=&r"(old), "=&r"(st)
+            : "r"(&g_vdrm_lock), "r"(me)
             : "memory", "cc");
-        if (old) __asm__ __volatile__("yield");
-    } while (old || st);
+        if (old != me) return;
+        __asm__ __volatile__("yield");
+    }
 }
 static void vdrm_unlock(void) {
     __atomic_store_n(&g_vdrm_lock, 0, __ATOMIC_RELEASE);
@@ -153,13 +173,15 @@ static int vdrm_link(const char*target, const char*rel) {
     long r = SC3(N_symlinkat, target, AT_FDCWD, p);
     return r == 0 || r == -EEXIST;
 }
-/* regular file: written under a pid-suffixed name, then renamed over the final name, so a reader never sees a part */
+/* regular file: written under a pid+tid suffixed name, then renamed over the final name, so a reader never sees a part.
+   pid and tid are both in the name: two threads (or two processes) writing the same file never share a tmp name. */
 static int vdrm_wfile(const char*rel, const char*body) {
-    char p[PM], t[PM + 32], d[24];
+    char p[PM], t[PM + 64], d[24], e[24];
     size_t n = 0, bl = strlen(body);
     if (!vdrm_full(p, rel)) return 0;
     vdrm_dec(d, (u64) sc(N_getpid, 0, 0, 0, 0, 0, 0));
-    if (!vdrm_put(t, &n, sizeof t, p) || !vdrm_put(t, &n, sizeof t, ".") || !vdrm_put(t, &n, sizeof t, d) || !vdrm_put(t, &n, sizeof t, ".tmp")) return 0;
+    vdrm_dec(e, (u64) sc(N_gettid, 0, 0, 0, 0, 0, 0));
+    if (!vdrm_put(t, &n, sizeof t, p) || !vdrm_put(t, &n, sizeof t, ".") || !vdrm_put(t, &n, sizeof t, d) || !vdrm_put(t, &n, sizeof t, ".") || !vdrm_put(t, &n, sizeof t, e) || !vdrm_put(t, &n, sizeof t, ".tmp")) return 0;
     long fd = SC4(N_openat, AT_FDCWD, t, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
     if (fd < 0) return 0;
     long w = sc(N_write, fd, (long) body, (long) bl, 0, 0, 0);
@@ -209,13 +231,20 @@ static int vdrm_build(void) {
     if (!vdrm_link("../../devices/platform/prx-drm/drm/renderD128", "class/drm/renderD128")) return 0;
     return vdrm_placeholder();
 }
-/* builds the tree once per process (lazily, on first use); the result is cached in g_vdrm_state */
+/* builds the tree once per process (lazily, on first use); the result is cached in g_vdrm_state.
+   Double-checked: the unlocked load is the fast path; the build runs under the lock, and the state is read again there,
+   so two threads that both see 0 do not build the tree twice. vdrm_build() takes no lock itself. */
 static int vdrm_ready(void) {
     int s = __atomic_load_n(&g_vdrm_state, __ATOMIC_ACQUIRE);
     if (!s) {
-        s = vdrm_build() ? 1 : -1;
-        if (s < 0) vdrm_say("prx-vdrm: cannot set up the render node\n");
-        __atomic_store_n(&g_vdrm_state, s, __ATOMIC_RELEASE);
+        vdrm_lock();
+        s = __atomic_load_n(&g_vdrm_state, __ATOMIC_ACQUIRE);
+        if (!s) {
+            s = vdrm_build() ? 1 : -1;
+            if (s < 0) vdrm_say("prx-vdrm: cannot set up the render node\n");
+            __atomic_store_n(&g_vdrm_state, s, __ATOMIC_RELEASE);
+        }
+        vdrm_unlock();
     }
     return s > 0;
 }
@@ -231,12 +260,26 @@ static const struct vdrm_row g_vdrm_rows[] = {
     { "/sys/bus/platform/drivers", "bus/platform/drivers", 0 },
     { "/sys/bus/platform", "bus/platform", 1 },
 };
-/* guest absolute path -> host path in the fake tree; 0 when the path is not one of the rows */
+/* true when s has a "." or ".." component (s is split at '/'). The row prefix is fixed, so only the rest is checked.
+   path.h has_dotdot() is defined later in the unity build, so this is the local copy. */
+static int vdrm_dots(const char*s) {
+    while (*s) {
+        while (*s == '/') s++;
+        const char*t = s;
+        while (*s && *s != '/') s++;
+        size_t l = (size_t) (s - t);
+        if ((l == 1 && t[0] == '.') || (l == 2 && t[0] == '.' && t[1] == '.')) return 1;
+    }
+    return 0;
+}
+/* guest absolute path -> host path in the fake tree; 0 when the path is not one of the rows, or when the part after
+   the row has a "." / ".." component. tr_canon() calls this on the raw path first, and again on the canonical path. */
 static int vdrm_map(const char*g, char*h) {
     for (unsigned i = 0; i < sizeof g_vdrm_rows / sizeof g_vdrm_rows[0]; i++) {
         const struct vdrm_row*r = &g_vdrm_rows[i];
         size_t gl = strlen(r->guest);
         if (r->exact ? strcmp(g, r->guest) != 0 : (strncmp(g, r->guest, gl) != 0 || (g[gl] && g[gl] != '/'))) continue;
+        if (vdrm_dots(g + gl)) return 0;
         if (!vdrm_ready() || !vdrm_full(h, r->rel)) return 0;
         size_t n = strlen(h);
         return vdrm_put(h, &n, PM, g + gl);
@@ -292,18 +335,42 @@ static char*vdrm_realpath(const char*p, char*out, int*handled) {
 static u64 vdrm_dev(u32 ma, u32 mi) {
     return ((ma & 0xfffff000ULL) << 32) | ((ma & 0xfffULL) << 8) | ((mi & 0xffffff00ULL) << 12) | (mi & 0xffULL);
 }
-/* struct stat (aarch64): st_dev@0, st_ino@OFF_INO, st_mode@MODE_OFF (u32), st_rdev@OFF_RDEV (u64) */
+/* does a stat result (dev, ino) name the placeholder? Costs no syscall once the tree is built (the identity is cached).
+   Before that, the common stat must stay cheap, so only an empty regular file (empty_reg) is checked, and then with one
+   newfstatat of the placeholder path. The tree is not built here: vdrm_map() and vdrm_is_fd() still build it lazily.
+   The placeholder is an empty regular file, so an inherited render-node fd can show up as one. */
+static int vdrm_probe_existing(u64 dev, u64 ino, int empty_reg) {
+    int s = __atomic_load_n(&g_vdrm_state, __ATOMIC_ACQUIRE);
+    u64 pd, pi, st[16];
+    if (s > 0) {
+        pd = g_vdrm_dev;
+        pi = g_vdrm_ino;
+    } else {
+        if (s < 0 || !empty_reg) return 0;
+        char p[PM];
+        if (!vdrm_full(p, "dev/dri/renderD128") || SC4(N_newfstatat, AT_FDCWD, p, st, 0) != 0) return 0;
+        pd = st[0];
+        pi = st[1];
+    }
+    return dev == pd && ino == pi;
+}
+/* struct stat (aarch64): st_dev@0, st_ino@OFF_INO, st_mode@MODE_OFF (u32), st_size@VDRM_OFF_SIZE, st_rdev@OFF_RDEV */
 static void vdrm_fix_stat(void*b) {
     char*c = b;
-    if (!vdrm_ready() || vdrm_rd64(c) != g_vdrm_dev || vdrm_rd64(c + OFF_INO) != g_vdrm_ino) return;
+    u32 m = vdrm_rd32(c + MODE_OFF);
+    int empty = (m & VDRM_S_IFMT) == VDRM_S_IFREG && vdrm_rd64(c + VDRM_OFF_SIZE) == 0;
+    if (!vdrm_probe_existing(vdrm_rd64(c), vdrm_rd64(c + OFF_INO), empty)) return;
     vdrm_wr32(c + MODE_OFF, VDRM_MODE);
     vdrm_wr64(c + OFF_RDEV, VDRM_RDEV);
 }
-/* struct statx: stx_mode u16@28, stx_ino u64@32, stx_rdev_major/minor u32@128/132, stx_dev_major/minor u32@136/140 */
+/* struct statx: stx_mode u16@28, stx_ino u64@32, stx_size u64@40, stx_rdev_major/minor u32@128/132,
+   stx_dev_major/minor u32@136/140 */
 static void vdrm_fix_statx(void*b) {
     char*c = b;
-    u16 m = VDRM_MODE;
-    if (!vdrm_ready() || vdrm_dev(vdrm_rd32(c + 136), vdrm_rd32(c + 140)) != g_vdrm_dev || vdrm_rd64(c + 32) != g_vdrm_ino) return;
+    u16 m = VDRM_MODE, sm;
+    memcpy(&sm, c + 28, 2);
+    int empty = (sm & VDRM_S_IFMT) == VDRM_S_IFREG && vdrm_rd64(c + 40) == 0;
+    if (!vdrm_probe_existing(vdrm_dev(vdrm_rd32(c + 136), vdrm_rd32(c + 140)), vdrm_rd64(c + 32), empty)) return;
     memcpy(c + 28, &m, 2);
     vdrm_wr32(c + 128, VDRM_MAJOR);
     vdrm_wr32(c + 132, VDRM_MINOR);
@@ -352,13 +419,15 @@ static int vdrm_get_cap(void*arg) {
 }
 /* dma-heap buffer (or memfd when no heap works): returns the fd, or -errno */
 static long vdrm_alloc(u64 len) {
-    /* the heap fd is opened once per process; the open runs under the lock so two threads cannot both store one */
+    /* the heap fd is opened once per process; the open runs under the lock so two threads cannot both store one.
+       A failed open is remembered, so later CREATE_DUMB calls go straight to the memfd fallback. */
     int hf = __atomic_load_n(&g_heapfd, __ATOMIC_ACQUIRE);
-    if (hf < 0) {
+    if (hf < 0 && !__atomic_load_n(&g_vdrm_heap_failed, __ATOMIC_ACQUIRE)) {
         vdrm_lock();
-        if (g_heapfd < 0) {
+        if (g_heapfd < 0 && !g_vdrm_heap_failed) {
             long f = SC4(N_openat, AT_FDCWD, "/dev/dma_heap/system", O_RDONLY | O_CLOEXEC, 0);
             if (f >= 0) __atomic_store_n(&g_heapfd, (int) f, __ATOMIC_RELEASE);
+            else __atomic_store_n(&g_vdrm_heap_failed, 1, __ATOMIC_RELEASE);
         }
         hf = g_heapfd;
         vdrm_unlock();
@@ -381,20 +450,47 @@ static long vdrm_alloc(u64 len) {
     }
     return fd;
 }
-/* first free slot takes fd; returns the handle (1-based), or -1 when the table is full */
-static int vdrm_store(int fd) {
-    int h = -1;
-    vdrm_lock();
+/* ---- BO table (the caller holds g_vdrm_lock for every helper with _locked in its name) ---- */
+/* the live slot that holds buffer (dev, ino), with one reference added; 0 when there is none */
+static int vdrm_ref_locked(u64 dev, u64 ino) {
+    if (!ino) return 0;
     for (int i = 0; i < VDRM_SLOTS; i++) {
-        if (!g_vbo[i].used) {
-            g_vbo[i].used = 1;
-            g_vbo[i].fd = fd;
-            h = i + 1;
-            break;
+        if (g_vbo[i].refcnt && g_vbo[i].dev == dev && g_vbo[i].ino == ino) {
+            g_vbo[i].refcnt++;
+            return i + 1;
         }
     }
-    vdrm_unlock();
-    return h;
+    return 0;
+}
+/* a new slot for fd, with one reference. The search starts at g_vdrm_next, so a handle freed just now is not handed
+   out again at once. Returns the handle (1-based), or 0 when the table is full. */
+static int vdrm_slot_locked(int fd, u64 size, u64 dev, u64 ino) {
+    for (unsigned k = 0; k < VDRM_SLOTS; k++) {
+        unsigned i = (g_vdrm_next + k) % VDRM_SLOTS;
+        if (!g_vbo[i].refcnt) {
+            g_vbo[i].fd = fd;
+            g_vbo[i].size = size;
+            g_vbo[i].dev = dev;
+            g_vbo[i].ino = ino;
+            g_vbo[i].refcnt = 1;
+            g_vdrm_next = (i + 1) % VDRM_SLOTS;
+            return (int) i + 1;
+        }
+    }
+    return 0;
+}
+/* fstat() of a fd into st (aarch64 struct stat); -errno on failure */
+static long vdrm_fstat(int fd, u64*st) {
+    return SC3(N_fstat, fd, st, 0);
+}
+/* byte size of a dma-buf or memfd, or 0 when unknown. dma-bufs report st_size 0, so this asks lseek(SEEK_END) and then
+   puts the file offset back: the fd may be the caller's own dup. */
+static u64 vdrm_size_of(int fd) {
+    long cur = SC3(N_lseek, fd, 0, VDRM_SEEK_CUR);
+    if (cur < 0) return 0;
+    long end = SC3(N_lseek, fd, 0, VDRM_SEEK_END);
+    SC3(N_lseek, fd, cur, VDRM_SEEK_SET);
+    return end > 0 ? (u64) end : 0;
 }
 static int vdrm_create_dumb(void*arg) {
     struct vdrm_create_dumb c;
@@ -406,8 +502,16 @@ static int vdrm_create_dumb(void*arg) {
     u64 size = pitch * c.height;
     long fd = vdrm_alloc((size + 4095) & ~4095ULL);
     if (fd < 0) return (int) fail((int) -fd);
-    int h = vdrm_store((int) fd);
-    if (h < 0) {
+    u64 st[16];
+    long r = vdrm_fstat((int) fd, st);
+    if (r != 0) {
+        sc(N_close, fd, 0, 0, 0, 0, 0);
+        return (int) fail((int) -r);
+    }
+    vdrm_lock();
+    int h = vdrm_slot_locked((int) fd, size, st[0], st[1]);
+    vdrm_unlock();
+    if (h == 0) {
         sc(N_close, fd, 0, 0, 0, 0, 0);
         return (int) fail(ENOMEM);
     }
@@ -422,25 +526,30 @@ static int vdrm_map_dumb(void*arg) {
     memcpy(&m, arg, sizeof m);
     if (!m.handle || m.handle > VDRM_SLOTS) return (int) fail(ENOENT);
     vdrm_lock();
-    int used = g_vbo[m.handle - 1].used;
+    u32 refs = g_vbo[m.handle - 1].refcnt;
     vdrm_unlock();
-    if (!used) return (int) fail(ENOENT);
+    if (!refs) return (int) fail(ENOENT);
     m.offset = (u64) m.handle << 32;   /* the offset mmap() looks for */
     memcpy(arg, &m, sizeof m);
     return 0;
 }
-/* GEM_CLOSE and DESTROY_DUMB: free the slot, then close the fd (exports hold their own references) */
+/* GEM_CLOSE and DESTROY_DUMB: drop one reference. The last one frees the slot, then closes the fd (exports hold their
+   own references). */
 static int vdrm_close_handle(u32 h) {
-    int fd = -1;
+    int fd = -1, ok = 0;
     if (!h || h > VDRM_SLOTS) return (int) fail(EINVAL);
     vdrm_lock();
-    if (g_vbo[h - 1].used) {
-        fd = g_vbo[h - 1].fd;
-        g_vbo[h - 1].used = 0;
+    struct vdrm_bo*b = &g_vbo[h - 1];
+    if (b->refcnt) {
+        ok = 1;
+        if (--b->refcnt == 0) {
+            fd = b->fd;
+            b->fd = -1;
+        }
     }
     vdrm_unlock();
-    if (fd < 0) return (int) fail(EINVAL);
-    sc(N_close, fd, 0, 0, 0, 0, 0);
+    if (!ok) return (int) fail(EINVAL);
+    if (fd >= 0) sc(N_close, fd, 0, 0, 0, 0, 0);
     return 0;
 }
 static int vdrm_h2fd(void*arg) {
@@ -449,23 +558,49 @@ static int vdrm_h2fd(void*arg) {
     if (!p.handle || p.handle > VDRM_SLOTS) return (int) fail(EINVAL);
     /* dup under the lock: a GEM_CLOSE on another thread could otherwise close the fd first */
     vdrm_lock();
-    long nfd = g_vbo[p.handle - 1].used ? SC3(N_fcntl, g_vbo[p.handle - 1].fd, (p.flags & O_CLOEXEC) ? VDRM_F_DUPFD_CLOEXEC : 0, 0) : -EINVAL;
+    struct vdrm_bo*b = &g_vbo[p.handle - 1];
+    long nfd = b->refcnt ? SC3(N_fcntl, b->fd, (p.flags & O_CLOEXEC) ? VDRM_F_DUPFD_CLOEXEC : 0, 0) : -EINVAL;
     vdrm_unlock();
     if (nfd < 0) return (int) fail((int) -nfd);
     p.fd = (int) nfd;
     memcpy(arg, &p, sizeof p);
     return 0;
 }
+/* PRIME_FD_TO_HANDLE: the buffer behind p.fd. A buffer this table already holds gets the same handle, with one more
+   reference and no new fd. Sockets, pipes, directories and character or block devices are not buffers (-EINVAL). */
 static int vdrm_fd2h(void*arg) {
     struct vdrm_prime p;
     memcpy(&p, arg, sizeof p);
-    long bfd = SC3(N_fcntl, p.fd, VDRM_F_DUPFD_CLOEXEC, 0);   /* our own dup: the caller keeps its fd */
-    if (bfd < 0) return (int) fail((int) -bfd);
-    int h = vdrm_store((int) bfd);
-    if (h < 0) {
-        sc(N_close, bfd, 0, 0, 0, 0, 0);
-        return (int) fail(ENOMEM);
+    u64 st[16];
+    long r = vdrm_fstat(p.fd, st);
+    if (r != 0) return (int) fail((int) -r);
+    const char*s = (const char*) st;
+    u32 type = vdrm_rd32(s + MODE_OFF) & VDRM_S_IFMT;
+    if (type == VDRM_S_IFDIR || type == VDRM_S_IFSOCK || type == VDRM_S_IFIFO || type == VDRM_S_IFCHR || type == VDRM_S_IFBLK) return (int) fail(EINVAL);
+    u64 dev = vdrm_rd64(s), ino = vdrm_rd64(s + OFF_INO), size = vdrm_rd64(s + VDRM_OFF_SIZE);
+    if (dev == g_vdrm_dev && ino == g_vdrm_ino) return (int) fail(EINVAL);   /* the render node itself */
+    vdrm_lock();
+    int h = vdrm_ref_locked(dev, ino);
+    vdrm_unlock();
+    if (h) {
+        p.handle = (u32) h;
+        memcpy(arg, &p, sizeof p);
+        return 0;
     }
+    /* a new buffer: our own dup (the caller keeps its fd). dma-bufs report st_size 0, so ask lseek for the size. */
+    long bfd = SC3(N_fcntl, p.fd, VDRM_F_DUPFD_CLOEXEC, 0);
+    if (bfd < 0) return (int) fail((int) -bfd);
+    if (!size) size = vdrm_size_of((int) bfd);
+    int fresh = 0;
+    vdrm_lock();
+    h = vdrm_ref_locked(dev, ino);   /* another thread may have imported the same buffer meanwhile */
+    if (!h) {
+        h = vdrm_slot_locked((int) bfd, size, dev, ino);
+        fresh = h != 0;
+    }
+    vdrm_unlock();
+    if (!fresh) sc(N_close, bfd, 0, 0, 0, 0, 0);
+    if (!h) return (int) fail(ENOMEM);
     p.handle = (u32) h;
     memcpy(arg, &p, sizeof p);
     return 0;
@@ -509,9 +644,16 @@ static int vdrm_mmap_hook(void*addr, size_t len, int prot, int flags, int fd, lo
     if (!h || h > VDRM_SLOTS || (uo & 0xffffffffULL) || !vdrm_is_fd(fd)) return 0;
     vdrm_lock();
     struct vdrm_bo*b = &g_vbo[h - 1];
-    if (!b->used) {
+    if (!b->refcnt) {
         vdrm_unlock();
         return 0;
+    }
+    /* like the kernel: a zero length, or one past the buffer's (page-rounded) end, is EINVAL. The size is compared
+       page-rounded because a mapping may cover whole pages past the byte size. */
+    if (!len || (b->size && len > ((b->size + 4095) & ~4095ULL))) {
+        vdrm_unlock();
+        *res = (void*) fail(EINVAL);
+        return 1;
     }
     /* the raw mmap runs under the lock: a GEM_CLOSE on another thread cannot close b->fd in between.
        dma-buf needs MAP_SHARED. */

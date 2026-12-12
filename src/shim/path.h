@@ -254,6 +254,13 @@ static int tr_canon(int dfd, const char*in, char*buf, int follow, const char**ou
     if (m<0) return-1;
     if (canon(g, res, follow, &bind)<0) return-1;
     if (gout) copyval(gout, PM, res);
+    /* PRX_VIRT_DRM, after canon(): the raw path was refused by vdrm_map() if it had "." or ".." parts. Its normalized
+       form (res) may name the fake tree (/dev/dri/./renderD128, renderD128 under /dev/dri). Check before any bind or
+       rootfs mapping, so a traversal cannot leave the fake tree or reach the rootfs. */
+    if (g_virt_drm && vdrm_map(res, buf)) {
+        *out = buf;
+        return 0;
+    }
     size_t rl = strlen(res);
     if (bind) {
         if (bind_to_host(bind-1, res, buf)<0) return-1;
