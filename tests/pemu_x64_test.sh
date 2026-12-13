@@ -14,7 +14,7 @@ T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 fail=0
 run() {  # name, expected_rc, build-args...; program args via ARGS
     local n="$1" rc="$2"; shift 2
-    if ! "$CC" "$@" -o "$T/$n" 2>"$T/$n.cc"; then echo "SKIP $n (does not build: $(head -1 "$T/$n.cc"))"; return; fi
+    if ! "$CC" -mno-avx "$@" -o "$T/$n" 2>"$T/$n.cc"; then echo "SKIP $n (does not build: $(head -1 "$T/$n.cc"))"; return; fi
     timeout 60 "$PEMU" "$T/$n" $ARGS >"$T/$n.out" 2>"$T/$n.err"; local got=$?
     if [ "$got" = 77 ]; then echo "SKIP $n (the host refuses what it tests)"; return; fi
     local exp="$D/$n.expect"

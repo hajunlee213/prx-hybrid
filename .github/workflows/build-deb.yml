@@ -13,7 +13,8 @@ permissions:
 jobs:
   check:
     name: Lint and smoke tests
-    runs-on: ubuntu-latest
+    # pemu_x64 emulates x86-64 through SSE4.2 (no AVX); Ubuntu 26.04's static toolchain emits AVX instructions.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
