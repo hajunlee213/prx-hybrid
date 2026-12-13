@@ -627,7 +627,7 @@ fi
 # Warnings are the stderr lines of a login (the probe runs once per login).
 wprobe() {  # PROOT [ENV=VAL ...]: the stderr of one login, where the proot probe warns
   local pr="$1"; shift
-  env "$@" PRX_PROOT="$pr" PRX_OPEN_AUTO=0 bash "$PRX" login pn --no-seccomp -- true 2>&1 >/dev/null || true
+  { env "$@" PRX_PROOT="$pr" PRX_OPEN_AUTO=0 bash "$PRX" login pn --no-seccomp -- true >/dev/null; } 2>&1 || true
 }
 mkesc "$T/mock/hs-v1" 1 "$T/mock/hs-v1.log"
 mkesc "$T/mock/hs-v2" 2 "$T/mock/hs-v2.log"
@@ -879,7 +879,7 @@ ISS_LD="$(readlink -f "$ISS_LD")"; ISS_LIBC="$(readlink -f "$ISS_LIBC")"
 ISS_LP="$ISS_GR/usr/lib/aarch64-linux-gnu:$ISS_GR/lib/aarch64-linux-gnu"
 ISS_PL="$IG/ld-patched"
 "$HOME/.local/share/prx/lib/ldpatch" "$ISS_LD" "$ISS_PL" >/dev/null || fail "issue3 checks: patch the loader"
-ISS_CC=("$CCB" --target=aarch64-linux-gnu -O1 -fno-builtin -fno-stack-protector -ffreestanding -nostdlib -fuse-ld=lld -Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1 -Wl,--no-as-needed)
+ISS_CC=("$CCB" --target=aarch64-linux-gnu -O1 -fno-builtin -fno-stack-protector -ffreestanding -nostdlib -fuse-ld=lld "-Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1" "-Wl,--no-as-needed")
 "${ISS_CC[@]}" -o "$IG/dynargs" "$HERE/tests/dynargs.c" "$ISS_LIBC" 2>"$IG/cc.err" || { cat "$IG/cc.err" >&2; fail "issue3 checks: build tests/dynargs.c"; }
 printf 'int iss_origin_marker = 1;\n' > "$IG/origin.c"
 "$CCB" --target=aarch64-linux-gnu -O1 -fno-builtin -ffreestanding -nostdlib -fuse-ld=lld -shared -Wl,-soname,libissorigin.so -o "$IG/libissorigin.so" "$IG/origin.c" 2>"$IG/cc.err" || { cat "$IG/cc.err" >&2; fail "issue3 checks: build the \$ORIGIN fixture library"; }
