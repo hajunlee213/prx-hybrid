@@ -132,10 +132,12 @@ awk 'BEGIN {
   for (i = 0; i < 2500; i++) printf "u%d:x:%d:%d:%s:/home/u%d:/bin/sh\n", i, 10000 + i, 10000 + i, g, i
   print "lastuser:x:99999:99999:Last:/home/last:/bin/bash"
 }' > "$T/shimroot/etc/passwd"
-if "$CCB" -w -o "$T/shim_unit" "$HERE/tests/shim_unit.c" 2>"$T/err" && "$T/shim_unit" "$T/shimroot" >/dev/null; then
+if "$CCB" -w -o "$T/shim_unit" "$HERE/tests/shim_unit.c" 2>"$T/err" && "$T/shim_unit" "$T/shimroot" >"$T/shim_unit.out"; then
   ok "shim: >32 group members, >48 KiB passwd/group, IPv6 literals"
 else
-  cat "$T/err" >&2; fail "shim: >32 group members, >48 KiB passwd/group, IPv6 literals"
+  cat "$T/err" >&2
+  [ -s "$T/shim_unit.out" ] && cat "$T/shim_unit.out" >&2
+  fail "shim: >32 group members, >48 KiB passwd/group, IPv6 literals"
 fi
 # kill_guard on the host (no rootfs needed): its rules and the kill/tgkill/tkill/sigqueue hooks, against a process in
 # its own session (the victim) and a pid that has exited (ESRCH passes through)

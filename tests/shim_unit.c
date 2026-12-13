@@ -82,7 +82,7 @@ int main(int argc, char**argv) {
             if (strcmp(ne[i], "PRX_RAWSYS=ruff:bun") == 0) f_list = 1;
             if (strcmp(ne[i], "PRX_SVCPATCH_DEBUG=1") == 0) f_dbg = 1;
         }
-        if (!f_list || !f_dbg) bad |= 2048;
+        if (!f_list || f_dbg != SVC_OK) bad |= 2048;
         afree(&a);
         a.n = 0;
         ne = mkenv(&a, svc_env, 1, NULL);
@@ -278,6 +278,8 @@ int main(int argc, char**argv) {
         u32 ru = (u32) sc(N_getuid, 0, 0, 0, 0, 0, 0);
         int sv_user = g_user, sv_home = g_home_root;
         u32 sv_ruid = g_ruid;
+        memcpy(g_root, argv[1], strlen(argv[1]) + 1);
+        g_rl = strlen(argv[1]);
         g_user = 1;
         g_ruid = ru;
         /* home /root: /root and below belong to the user; /rootx (another name) and system paths stay root */
