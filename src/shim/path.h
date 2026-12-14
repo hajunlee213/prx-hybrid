@@ -89,10 +89,52 @@ static int has_dotdot(const char*s) {
     }
     return 0;
 }
-static int mkabs(int dfd, const char*in, char*g) {
+/* /proc/<pid>/root, /proc/self/root and /proc/thread-self/root: the magic link to a process's root. The host kernel
+   follows it to the Android host /, which SELinux denies to the guest, so xdg-desktop-portal refuses every request from
+   a prx app ("Unable to open /proc/<pid>/root"). A dereferenced link, or a path below it, is the guest root instead:
+   "/" or "/rest". Returns 1 and writes that guest path to out. Returns 0 when p is not such a path, when the bare link
+   is not dereferenced (follow 0 and nothing after "root": lstat and readlink see the real symlink), or when <pid> does
+   not exist (the kernel then gives ENOENT). p is absolute. */
+static int proc_root_map(const char*p, int follow, char*out) {
+    static const char pre[] = "/proc/";
+    if (!g_rl || strncmp(p, pre, sizeof pre-1) != 0) return 0;
+    const char*q = p+sizeof pre-1, *e = q;
+    while (*e && *e != '/') e++;
+    size_t cl = (size_t)(e-q);
+    int self = (cl == 4 && memcmp(q, "self", 4) == 0) || (cl == 11 && memcmp(q, "thread-self", 11) == 0);
+    if (!self) {
+        if (cl == 0 || cl > 10) return 0;
+        for (const char*d = q; d<e; d++)
+            if (*d<'0' || *d>'9') return 0;
+    }
+    const char*pe = e;
+    if (*e != '/') return 0;
+    while (*e == '/') e++;
+    if (strncmp(e, "root", 4) != 0 || (e[4] && e[4] != '/')) return 0;
+    const char*rest = e+4;
+    if (!*rest && !follow) return 0;
+    if (!self) {
+        /* the process must exist: /proc/<pid> is the host's own directory (identity bind) */
+        char pp[24];
+        size_t n = (size_t)(pe-p);
+        memcpy(pp, p, n);
+        pp[n] = 0;
+        if (SC3(N_faccessat, AT_FDCWD, pp, 0) != 0) return 0;
+    }
+    if (!*rest) {
+        out[0] = '/';
+        out[1] = 0;
+        return 1;
+    }
+    if (strlen(rest) >= PM) return 0;
+    memcpy(out, rest, strlen(rest)+1);
+    return 1;
+}
+static int mkabs(int dfd, const char*in, char*g, int follow) {
     size_t il = strlen(in);
     if (in[0] == '/') {
         if (hasroot(in)) return 1;
+        if (proc_root_map(in, follow, g)) return 0;
         int bi = in_bind(in);
         if (bi && g_bid[bi-1] && !has_dotdot(in)) return 1;
         if (il >= PM) {
@@ -120,7 +162,16 @@ static int mkabs(int dfd, const char*in, char*g) {
         b = base+g_rl;
         if (!*b) b = "/";
     } else if ((ib = in_bind(base)) && g_bid[ib-1]) {
-        if (!has_dotdot(in)) return 1;
+        if (!has_dotdot(in)) {
+            /* relative to an identity-bound dir (dfd or cwd is /proc/<pid>, or /proc): it may name /proc/<pid>/root */
+            char full[PM];
+            size_t fb = strlen(base);
+            if (fb+il+2 >= PM) return 1;
+            memcpy(full, base, fb);
+            full[fb] = '/';
+            memcpy(full+fb+1, in, il+1);
+            return proc_root_map(full, follow, g) ? 0 : 1;
+        }
         b = base;
     } else if (!(b = rev_bind(base, rb))) {
         return 1;
@@ -181,6 +232,22 @@ static int canon(const char*gin, char*res, int follow, int*bind) {
         p = e;
         int bi = in_bind(res);
         if (bi && g_bid[bi-1] && !sub_bind(res, rl)) {
+            /* reached through a symlink (mkabs saw only the literal path): res is the canonical prefix, p the rest */
+            char full[PM], pr[PM];
+            size_t pl = strlen(p);
+            if (rl+pl >= PM) {
+                fail(ENAMETOOLONG);
+                return-1;
+            }
+            memcpy(full, res, rl);
+            memcpy(full+rl, p, pl+1);
+            if (proc_root_map(full, follow, pr)) {
+                memcpy(rest, pr, strlen(pr)+1);
+                p = rest;
+                res[1] = 0;
+                rl = 1;
+                continue;
+            }
             if (has_dotdot(p)) continue;
             size_t tl = strlen(p);
             if (rl+tl >= PM) {
@@ -246,7 +313,7 @@ static int tr_canon(int dfd, const char*in, char*buf, int follow, const char**ou
     if (g_self_exe[0] && follow && is_proc_exe(in)) in = g_self_exe;
     char g[PM], res[PM];
     int bind;
-    int m = mkabs(dfd, in, g);
+    int m = mkabs(dfd, in, g, follow);
     if (m>0) {
         if (gout) copyval(gout, PM, in);
         return 0;

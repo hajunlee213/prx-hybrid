@@ -333,7 +333,7 @@ static int prep_exec(struct ar*a, const char*path, char*const argv[], char*const
         gp = g_self_exe;
         if (argc>0 && is_proc_exe(av[0])) av[0] = (char*) g_self_exe;
     } else if (gp[0] != '/') {
-        if (mkabs(AT_FDCWD, gp, gpath) == 0) {
+        if (mkabs(AT_FDCWD, gp, gpath, 1) == 0) {
             gp = gpath;
         } else {
             char cwd[PM];

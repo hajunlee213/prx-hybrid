@@ -130,7 +130,7 @@ static char*do_realpath(const char*p, char*out) {
     }
     char g[PM], res[PM], hb[PM];
     if (g_rl && g_self_exe[0] && is_proc_exe(p)) p = g_self_exe;
-    int m = g_rl ? mkabs(AT_FDCWD, p, g) : 1;
+    int m = g_rl ? mkabs(AT_FDCWD, p, g, 1) : 1;
     if (m<0) return NULL;
     if (m>0) {
         if (!real) real = nextsym("realpath");
