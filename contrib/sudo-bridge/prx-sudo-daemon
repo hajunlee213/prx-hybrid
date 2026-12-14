@@ -108,7 +108,7 @@ def parse_body(raw: bytes) -> dict:
             isinstance(k, str) and isinstance(v, str) and NAME_RE.fullmatch(k) and "\0" not in v
             for k, v in env.items()):
         raise BadRequest("bad env")
-    container = body.get("container", "debian")
+    container = body.get("container", "ubuntu")
     if not isinstance(container, str) or not CONTAINER_RE.fullmatch(container):
         raise BadRequest("bad container")
     keep = body.get("keep_env", False)
