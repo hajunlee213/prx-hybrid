@@ -59,6 +59,22 @@ def client_fd(i):
         return os.open(os.devnull, os.O_RDWR)
 
 
+def default_container():
+    v = os.environ.get("SUDO_BRIDGE_CONTAINER")
+    if v:
+        return v
+    try:
+        with open("/etc/os-release", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("ID="):
+                    val = line[3:].strip().strip('"').strip("'")
+                    if val:
+                        return val
+    except OSError:
+        pass
+    return "debian"
+
+
 def main(args):
     global _sock
     for s in FORWARD:
@@ -79,7 +95,7 @@ def main(args):
             "argv": args,
             "cwd": os.getcwd(),
             "env": select_env(dict(os.environ), keep),
-            "container": os.environ.get("SUDO_BRIDGE_CONTAINER", "debian"),
+            "container": default_container(),
             "keep_env": keep,
         }).encode("utf-8")
     except (OSError, UnicodeEncodeError) as exc:

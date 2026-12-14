@@ -59,7 +59,7 @@ Guest (`sudo` and `prx-sudo-client`):
 
 - `SUDO_BRIDGE_SOCK`: socket path (default `/tmp/prx-open/sudo.sock`).
 - `SUDO_BRIDGE_CLIENT`: client path used by the wrapper (default `/usr/local/lib/prx-sudo/prx-sudo-client`).
-- `SUDO_BRIDGE_CONTAINER`: prx login name (default `debian`).
+- `SUDO_BRIDGE_CONTAINER`: prx login name (default: `ID=` from `/etc/os-release`, else `debian`).
 
 ## Protocol
 
