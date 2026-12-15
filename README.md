@@ -1,10 +1,30 @@
-# prx
+# prx-hybrid
 
-User-space container / path-translation engine (glibc rootfs, no root needed).
+prx-hybrid is a fork of [prx](https://github.com/HilmiRidho/prx) by HilmiCode (Apache-2.0). The command is still `prx`.
 
-`prx` runs a glibc-based Linux root filesystem as an unprivileged user, without root, namespaces or ptrace. Paths are translated by an `LD_PRELOAD` shim, and the guest's dynamic loader and libc are patched at run time.
+`prx` is a user-space container / path-translation engine (glibc rootfs, no root needed). It runs a glibc-based Linux root filesystem as an unprivileged user, without root, namespaces or ptrace. Paths are translated by an `LD_PRELOAD` shim, and the guest's dynamic loader and libc are patched at run time. prx-hybrid adds two fallbacks for code the shim cannot see: an in-process patcher (svcpatch) and a proot-based route with the proot-prx escape.
 
 Current version: **1.0.1** (see [Changelog](#changelog)).
+
+## Architecture
+
+Three routes run a program. The shim is the default. The other two cover what the shim cannot see.
+
+    prx starts a program
+          |
+          +-- dynamic glibc ELF (PT_INTERP) ------------> [1] shim
+          |                                               LD_PRELOAD shim + patched loader
+          |                                               children stay in the shim
+          |
+          +-- dynamic ELF with raw svc path calls ------> [2] svcpatch (aarch64)
+          |   (detected, or listed in PRX_RAWSYS)         svc sites patched to in-process
+          |                                               traps; children stay in the shim
+          |
+          +-- static ELF, dynamic Go, PRX_PROOT_FORCE ---> [3] proot-prx (ptrace)
+                                                          --prx-escape for static ELF:
+                                                          dynamic children go back to [1]
+
+Name lists (`PRX_PROOT_SKIP`, `PRX_PROOT_FORCE`, `PRX_RAWSYS`) override detection. Outside aarch64, or with `PRX_SVCPATCH=0`, a `PRX_RAWSYS` program takes route [3] instead of [2]. The table in [How it works](#how-it-works) lists every case.
 
 ## How it works
 
@@ -39,8 +59,8 @@ For the design history, see [docs/design.md](docs/design.md).
 - Linux on x86_64 or aarch64 (including Termux on Android).
 - `bash` 4.3+, `coreutils`, `tar`, `findutils`, `sed`, `grep`.
 - `gcc` or `clang` (compiles the shim).
-- `proot-prx`: the supported fallback for static programs (see [proot fallback](#proot-fallback)). Build the [prx-escape fork of PRoot](https://github.com/hajunlee213/proot-fork) (branch `prx-escape`) and install the binary as `proot-prx` in `PATH`.
-  - prx checks the build with `proot-prx --prx-escape-version`, which must print the escape contract prx expects (`1`). Any other answer turns the escape off with a warning. Rebuild `proot-prx` after updating prx or proot-fork.
+- `proot-prx`: the supported fallback for static programs (see [proot fallback](#proot-fallback)). Install it with `make install-proot-prx PREFIX=...` (see [Install](#install)). To build it by hand, use the [prx-escape fork of PRoot](https://github.com/hajunlee213/proot-prx) (branch `prx-escape`) and install the binary as `proot-prx` in `PATH`.
+  - prx checks the build with `proot-prx --prx-escape-version`, which must print the escape contract prx expects (`1`). Any other answer turns the escape off with a warning. Rebuild `proot-prx` after updating prx or proot-prx.
   - Upstream `proot` also works, in a degraded mode: static programs and everything they start stay fully traced under ptrace, which is slower. prx warns about it once per `prx login`; `PRX_PROOT_ESCAPE=0` silences the warning.
   - Without any proot, static programs run on the host without path translation.
 - Optional:
@@ -48,7 +68,22 @@ For the design history, see [docs/design.md](docs/design.md).
   - `xz`, `zstd`, `bzip2`: extract rootfs archives in those formats.
   - `qemu-user`: run a rootfs of the other architecture (or i386), or use the built-in [pemu](#pemu-built-in-emulator-experimental).
 
-## Installation
+## Install
+
+From source, with the proot-prx fallback (recommended):
+
+    make install PREFIX="$HOME/.local"                    # prx
+    make install-proot-prx PREFIX="$HOME/.local"          # proot-prx and its loader
+    prx build                                             # shim, loader patcher, emulator
+
+`make install-proot-prx` runs `scripts/install-proot-prx.sh`. It clones [proot-prx](https://github.com/hajunlee213/proot-prx) into `~/.cache/prx/proot-prx`, builds it, installs `$PREFIX/bin/proot-prx` and `$PREFIX/libexec/proot-prx/loader`, and checks `proot-prx --prx-escape-version` against the contract (`1`). When the script runs directly, it also takes `--src DIR`, `--repo URL`, `--ref REF`, `--jobs N` and `--dry-run`.
+
+Build dependencies:
+
+- Termux: `pkg install git clang make libtalloc`
+- Debian / Ubuntu: `sudo apt install git build-essential libtalloc-dev`
+
+`make check` also runs `check-proot-prx` when proot-prx is installed; it is skipped otherwise. For a manual build of proot-prx, see the README in the proot-prx repository.
 
 ### Option 1: `.deb` package
 
@@ -146,7 +181,10 @@ Variables prx passes to the shim internally are listed in prx(1).
     man/prx.1      manual page
     tests/         smoke tests, shim tests, emulator self-tests and fuzzers
     packaging/     build-deb.sh [debian|termux]
+    scripts/       install-proot-prx.sh (fetch, build and install proot-prx)
+    contrib/       opt-in desktop helpers (prx-apps, sudo-bridge, system-bus)
     examples/      example Termux launcher script
+    LICENSE, NOTICE  Apache-2.0 license and upstream attribution
     .github/       CI workflow (make check, .deb build, releases)
     Makefile       install / uninstall / lint / check / pemu targets
 
@@ -225,4 +263,6 @@ If a prx-open daemon socket exists, `prx login` binds its directory into the gue
 
 ## License
 
-Apache License 2.0, see [LICENSE](LICENSE).
+prx-hybrid is licensed under the Apache License 2.0, see [LICENSE](LICENSE). [NOTICE](NOTICE) gives the upstream attribution to prx (HilmiCode, Apache-2.0) and lists the changes from upstream.
+
+proot-prx is a separate program, not part of this project. It is licensed under GPL-2.0-or-later (a fork of termux/proot) and lives in its own repository, [hajunlee213/proot-prx](https://github.com/hajunlee213/proot-prx). `make install-proot-prx` fetches and builds it on your machine. prx runs it only as a separate process (via `execve`) and never includes its source. This repository contains no GPL code.

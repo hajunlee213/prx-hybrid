@@ -1,0 +1,34 @@
+prx-hybrid
+Copyright 2026 Hajun Lee and contributors
+
+prx-hybrid is licensed under the Apache License, Version 2.0. See LICENSE.
+
+This product includes software developed by HilmiCode (https://github.com/HilmiRidho/prx),
+licensed under the Apache License 2.0.
+
+Changes from upstream
+---------------------
+
+- svcpatch (aarch64): raw svc sites for path syscalls in a dynamic program are patched
+  to in-process traps that the shim handles.
+- Automatic detection of raw path syscalls in dynamic programs, plus the PRX_RAWSYS
+  list as an override.
+- proot fallback for static ELF, dynamic Go and listed programs, with a proot-prx
+  escape (--prx-escape) that hands dynamic children back to the shim, and a version
+  handshake (escape contract 1).
+- Chromium, Electron and CEF compatibility: automatic --no-sandbox and PRX_CHROMIUM_FLAGS
+  injection for detected main binaries.
+- Kill guard: kill(), killpg() and syscall(SYS_kill) cannot signal every process of the
+  uid or processes outside the guest.
+- D-Bus peer credentials mapped to the prx identity; opt-in System D-Bus, polkit and
+  PackageKit files in contrib/system-bus/.
+- Desktop integration: prx-open socket bind, and an opt-in sudo bridge for the proot
+  route in contrib/sudo-bridge/.
+- Guest PRX=1 marker, a default guest PATH with $HOME/.local/bin, and canonical
+  /proc/self/exe resolution for symlink-invoked programs.
+
+proot-prx is a separate program, licensed under the GNU General Public License,
+version 2 or later (GPL-2.0-or-later). It is a fork of termux/proot. proot-prx is not
+part of prx-hybrid and its source code is not included in this product. It is
+distributed from its own repository, https://github.com/hajunlee213/proot-prx. prx-hybrid
+runs proot-prx only as a separate process, started with execve.

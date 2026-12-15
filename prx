@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 PRX_VERSION=1.0.1
 # Escape contract version: the answer prx expects from `proot-prx --prx-escape-version`. Bump it
-# together with PRX_ESCAPE_CONTRACT in proot-fork. A mismatch turns the escape off, with a warning.
+# together with PRX_ESCAPE_CONTRACT in proot-prx. A mismatch turns the escape off, with a warning.
 PRX_ESC_CONTRACT=1
 set -eu
 # Data directory: $PRX_HOME if set; else the XDG location.

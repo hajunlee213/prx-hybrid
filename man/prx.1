@@ -156,8 +156,9 @@ Path to a \fBproot\fR binary used as automatic fallback for static or Go ELF
 binaries, or \fB0\fR to disable fallback (default: auto-detected from PATH,
 \fBproot-prx\fR in PATH, then \fBproot-prx\fR next to the prx script, then \fBproot\fR).
 \fBproot-prx\fR, the prx-escape fork of PRoot (source:
-https://github.com/hajunlee213/proot-fork, branch \fBprx-escape\fR), is the
-supported fallback. Upstream \fBproot\fR works in a degraded mode: static
+https://github.com/hajunlee213/proot-prx, branch \fBprx-escape\fR), is the
+supported fallback; \fBmake install-proot-prx\fR clones, builds and installs it.
+Upstream \fBproot\fR works in a degraded mode: static
 programs and everything they start stay fully traced, which is slower; prx
 warns about it once per login. Without any proot, static programs run on the
 host without path translation.

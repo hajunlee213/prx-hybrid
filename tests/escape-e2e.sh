@@ -3,7 +3,7 @@
 # Needs an installed prx, a glibc rootfs (default: debian), clang and a proot-prx that answers
 # `--prx-escape-version` with the current escape contract (1, PRX_ESC_CONTRACT in prx). PRX_PROOT picks
 # the proot (default: proot-prx in PATH). Skips when any of them is missing, and also when the found
-# proot reports another contract version (rebuild proot-prx from proot-fork).
+# proot reports another contract version (rebuild proot-prx: make install-proot-prx).
 set -u
 PRX="${PRX:-$HOME/.local/bin/prx}"
 NAME="${PRX_E2E_ROOTFS:-debian}"

@@ -1,6 +1,6 @@
 # 데스크톱 Linux 검증 가이드 (2026-11-29)
 
-hardening v2(`559ad22`)의 수정 중 Android(Termux) 기기에서는 검증할 수 없었던 3가지를 데스크톱 Linux에서 확인한다.
+hardening v2(`6379653`)의 수정 중 Android(Termux) 기기에서는 검증할 수 없었던 3가지를 데스크톱 Linux에서 확인한다.
 이 문서만으로 작업할 수 있게 썼다. 폰 쪽 상세 기록(`~/docs/prx-hardening-v2-plan.md` 등)은 저장소 밖에 있어 랩탑에는 없다.
 
 **상태: 완료 (2026-11-29).** 세 항목 모두 통과했다. 업스트림 proot 5.4.0도 `!` 바인드 문법을 지원해 `PRX_PROOT_NODEREF=1`이 정상이고,
@@ -17,7 +17,7 @@ hardening v2(`559ad22`)의 수정 중 Android(Termux) 기기에서는 검증할 
 ## 1. 준비
 
 ```sh
-git clone https://github.com/hajunlee213/prx-fork.git && cd prx-fork
+git clone https://github.com/hajunlee213/prx-hybrid.git && cd prx-hybrid
 sudo apt install -y build-essential proot xz-utils   # 배포판에 맞게. proot는 3번 항목용 (업스트림 proot)
 uname -r; ldd --version | head -1; proot --version 2>&1 | head -2   # 결과 기록
 prx build && bash tests/smoke.sh                      # 폰(Termux) 73개, Ubuntu 랩탑 79개 통과 (`make` 단독은 사용법만 출력)
