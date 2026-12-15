@@ -662,12 +662,15 @@ while IFS="$tab" read -r hl ht; do
 [ -n "$hl" ] && [ -n "$ht" ] || continue
 local hh ht2
 hh="$(rpath "$dest" "/$hl" nofollow 2>/dev/null)" && ht2="$(rpath "$dest" "/$ht" 2>/dev/null)" || continue
-if [ ! -e "$hh" ] && [ -f "$ht2" ]; then
+if [ ! -e "$hh" ] && [ ! -L "$hh" ] && [ -f "$ht2" ]; then
 mkdir -p "$(dirname "$hh")" 2>/dev/null || true
-cp -p "$ht2" "$hh" 2>/dev/null && nfix=$((nfix+1))
+# A relative symlink, not a copy: Ubuntu's uutils multicall binary alone has over 100 hard links.
+local rel; rel="$(realpath -s -m --relative-to="$(dirname "/$hl")" "/$ht" 2>/dev/null)" || rel=""
+if { [ -n "$rel" ] && ln -s "$rel" "$hh" 2>/dev/null; } || cp -p "$ht2" "$hh" 2>/dev/null; then nfix=$((nfix+1)); fi
 fi
-done < <(sed -n "s/^tar: \(.*\): Cannot hard link to '\(.*\)': .*/\1$tab\2/p" "$terr")
-[ "$nfix" -gt 0 ] && info "Hard links that could not be created were replaced by copies: $nfix"
+# GNU tar quotes the target as '...' or, in some builds even under LC_ALL=C, as UTF-8 curly quotes.
+done < <(sed -n -E "s/^tar: (.*): Cannot hard link to ('|\xe2\x80\x98)(.*)('|\xe2\x80\x99): .*/\1$tab\3/p" "$terr")
+[ "$nfix" -gt 0 ] && info "Hard links that could not be created were replaced by symlinks: $nfix"
 fi
 if [ ! -e "$dest/etc" ] && [ "$(ls -A "$dest" | wc -l)" = 1 ]; then
 local sub; sub="$(ls -A "$dest")"
