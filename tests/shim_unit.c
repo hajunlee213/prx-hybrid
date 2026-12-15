@@ -320,7 +320,7 @@ int main(int argc, char**argv) {
                 memcpy(p + strlen(p), rel[i], strlen(rel[i]) + 1);
                 if (own_is_root_host(p) != 0) bad |= 1LL<<31;
             }
-            const char*sys[] = {"/rootx", "/root2/a", "/usr/bin/sudo", "/etc/passwd", "/home/u0_a123/x"};
+            const char*sys[] = {"/rootx", "/root2/a", "/usr/bin/sudo", "/etc/passwd", "/home/testuser/x"};
             int want[] = {1, 1, 1, 1, 0};
             for (int i = 0; i < 5; i++) {
                 memcpy(p, argv[1], strlen(argv[1]) + 1);
@@ -339,7 +339,7 @@ int main(int argc, char**argv) {
         {
             char *h_root[] = {"PRX_SECCOMP=0", "HOME=/root", NULL};
             char *h_root_slash[] = {"PRX_SECCOMP=0", "HOME=/root/", NULL};
-            char *h_user[] = {"PRX_SECCOMP=0", "HOME=/home/u0_a123", NULL};
+            char *h_user[] = {"PRX_SECCOMP=0", "HOME=/home/testuser", NULL};
             char *h_prefix[] = {"PRX_SECCOMP=0", "HOMEBREW=/root", "HOME=/rootfs", NULL};
             char *h_none[] = {"PRX_SECCOMP=0", "HOMEBREW=/root", NULL};
             g_inited = 0; prx_do_init(h_root); if (!g_home_root) bad |= 1LL<<34;

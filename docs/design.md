@@ -228,4 +228,4 @@ Two directions are open. The first is to replace name lists with detection. A dy
 
 The second is dynamic Go under svcpatch, as a time-limited experiment. Go's raw calls sit in a few runtime and `syscall` wrappers. Before anything else, the SIGTRAP handler must be tested against Go's own signal use. Static Go binaries, which most release builds are, stay on proot with escape. Routing for `execveat` and `fexecve` is also not handled yet.
 
-Detailed measurements and test logs are in the working notes under `docs/hajun/` (in Korean).
+Detailed measurements and test logs were kept in the maintainer's working notes (in Korean) and are not part of this repository.

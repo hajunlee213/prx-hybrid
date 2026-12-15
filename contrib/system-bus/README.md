@@ -64,7 +64,7 @@ prx login debian --no-root-id -- pkcon backend-details
 tests/runtime-limits-e2e.sh        # R3 and R4 pass while the desktop runs
 ```
 
-For the Ubuntu rootfs (`ubuntu`, desktop from `puland`), the user name is `u0_a123` (`id -un` in
+For the Ubuntu rootfs (`ubuntu`, desktop from `puland`), the user name is the Termux user, such as `u0_a123` (`id -un` in
 `prx login ubuntu --no-root-id`). Install the six guest files (`system-local.conf`, `prx-dbus-helper`,
 `49-prx.rules`, `prx-timedate1`, `org.freedesktop.timedate1.service`, `org.freedesktop.timedate1.conf`) to
 the paths above. Back up any file that already exists first. A running system bus keeps the config it

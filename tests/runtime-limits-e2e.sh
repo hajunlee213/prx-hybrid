@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# runtime-limits-e2e.sh - reproduction checks for the runtime limits of issue #2 (see docs/hajun/done/prx-runtime-limits-plan-2026-12-03.md).
+# runtime-limits-e2e.sh - reproduction checks for the runtime limits of issue #2.
 # R1 is a regression check that passes today (shim route: sudo sees uid 0). R2-R4 are known failures (XFAIL) that
 # reproduce the missing root on the proot route, the missing System D-Bus and the missing PackageKit. Each one must
 # pass once its fix is present: R2 with the sudo bridge, R3 while the prx11 XFCE stack runs, R4 when the bus runs and
