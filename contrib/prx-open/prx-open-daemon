@@ -1,0 +1,669 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""Host Unix domain socket daemon for opening HTTP(S) URLs from prx/proot containers."""
+
+from dataclasses import dataclass, field
+import errno
+import fcntl
+import os
+import selectors
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.parse
+
+PREFIX = os.environ.get("PREFIX", "/data/data/com.termux/files/usr")
+SOCK_DIR = os.environ.get("PRX_OPEN_SOCK_DIR", os.path.join(PREFIX, "tmp", "prx-open"))
+SOCK_PATH = os.path.join(SOCK_DIR, "socket")
+LOCK_PATH = os.path.join(SOCK_DIR, "daemon.lock")
+LOG_PATH = os.environ.get("PRX_OPEN_LOG", os.path.expanduser("~/.cache/prx-open-daemon.log"))
+MAX_LOG_BYTES = 1024 * 1024
+MAX_URL_LEN = 16384
+MAX_LINE_BYTES = 16448
+CLIENT_DEADLINE_SECS = 2.0
+MAX_CLIENTS = 32
+
+_stop_flag = False
+
+
+@dataclass
+class ClientState:
+    conn: socket.socket
+    deadline: float
+    peer_pid: int
+    peer_uid: int
+    buf: bytearray = field(default_factory=bytearray)
+    saw_newline: bool = False
+
+
+def ensure_log_dir() -> None:
+    d = os.path.dirname(LOG_PATH)
+    if d:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+
+
+def rotate_log_if_needed() -> None:
+    try:
+        ensure_log_dir()
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > MAX_LOG_BYTES:
+            fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+    except OSError:
+        pass
+
+
+def log_msg(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    data = f"[{ts}] {msg}\n".encode("utf-8", errors="replace")
+    try:
+        ensure_log_dir()
+        fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            if os.fstat(fd).st_size > MAX_LOG_BYTES:
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def redact_url(url: str) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        port = parsed.port
+        if scheme in ("http", "https") and host:
+            fmt_host = f"[{host}]" if ":" in host else host
+            return f"{scheme}://{fmt_host}:{port}" if port is not None else f"{scheme}://{fmt_host}"
+    except ValueError:
+        pass
+    for sep in ("?", "#", "@"):
+        idx = url.find(sep)
+        if idx != -1:
+            url = url[:idx]
+    cleaned = "".join(c if 0x20 <= ord(c) < 0x7F else "?" for c in url[:64])
+    return cleaned
+
+
+def ensure_sock_dir() -> None:
+    os.makedirs(SOCK_DIR, mode=0o700, exist_ok=True)
+    os.chmod(SOCK_DIR, 0o700)
+
+
+def handle_term(_signum, _frame) -> None:
+    global _stop_flag
+    _stop_flag = True
+
+
+def ping_socket(timeout: float = 0.5) -> bool:
+    if not os.path.exists(SOCK_PATH):
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        s.connect(SOCK_PATH)
+        s.sendall(b"PING\n")
+        resp = s.recv(64)
+        return resp == b"PONG\n"
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def validate_url(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        raw_len = len(url.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+    if raw_len == 0 or raw_len > MAX_URL_LEN:
+        return False
+    if url.startswith("-"):
+        return False
+    for ch in url:
+        code = ord(ch)
+        if code <= 0x20 or code == 0x7F or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            return False
+    lower = url.lower()
+    if not (lower.startswith("http://") or lower.startswith("https://")):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if not parsed.netloc or parsed.netloc.startswith("-") or "\\" in parsed.netloc:
+        return False
+    if not parsed.hostname or parsed.hostname.startswith("-"):
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    return True
+
+
+def build_clean_env() -> dict[str, str]:
+    env = {}
+    drop_exact = {
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "CHROME_DATA_DIR",
+        "CHROME_PROFILE",
+        "CHROME_WM_CLASS",
+    }
+    # PRX_NOGPU is a chrome-prx setting, not prx session state: keep it.
+    keep_prx = {"PRX_NOGPU"}
+    for k, v in os.environ.items():
+        if k in drop_exact or (k.startswith("PRX_") and k not in keep_prx):
+            continue
+        env[k] = v
+    home = os.path.expanduser("~")
+    env.setdefault("HOME", home)
+    if not env.get("DISPLAY"):
+        env["DISPLAY"] = ":0"
+    env.setdefault("PREFIX", PREFIX)
+    local_bin = os.path.join(home, ".local", "bin")
+    cur_path = env.get("PATH", "")
+    parts = [p for p in cur_path.split(":") if p]
+    if local_bin not in parts:
+        env["PATH"] = f"{local_bin}:{cur_path}" if cur_path else local_bin
+    return env
+
+
+def spawn_browser(url: str, peer_pid: int) -> subprocess.Popen:
+    override = os.environ.get("PRX_OPEN_CMD", "").strip()
+    if override:
+        parts = shlex.split(override)
+        if not parts:
+            raise ValueError("empty PRX_OPEN_CMD")
+        if any("%s" in tok for tok in parts):
+            cmd = [tok.replace("%s", url) for tok in parts]
+        else:
+            cmd = parts + [url]
+    else:
+        # Default: the Android default browser through Termux. Without termux-open-url there is no
+        # opener, so fail with a clear message (the caller gets ERR spawn_failed and the log shows it).
+        opener = shutil.which("termux-open-url")
+        if not opener:
+            raise OSError("no opener: set PRX_OPEN_CMD or install termux-open-url")
+        cmd = [opener, url]
+    env = build_clean_env()
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    log_msg(f"OPEN peer_pid={peer_pid} spawned_pid={proc.pid} url={redact_url(url)}")
+    return proc
+
+
+def send_and_close(
+    sel: selectors.BaseSelector | None,
+    clients: dict[int, ClientState] | None,
+    conn: socket.socket,
+    msg: bytes | None,
+) -> None:
+    if sel is not None:
+        try:
+            sel.unregister(conn)
+        except (KeyError, ValueError, OSError):
+            pass
+    if clients is not None:
+        try:
+            clients.pop(conn.fileno(), None)
+        except (ValueError, OSError):
+            pass
+    if msg is not None:
+        try:
+            conn.settimeout(0.5)
+            conn.sendall(msg)
+        except OSError:
+            pass
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def process_request(
+    sel: selectors.BaseSelector,
+    clients: dict[int, ClientState],
+    state: ClientState,
+    active_procs: list[subprocess.Popen],
+) -> None:
+    raw = bytes(state.buf)
+    if raw == b"PING":
+        send_and_close(sel, clients, state.conn, b"PONG\n")
+        return
+
+    if not raw.startswith(b"OPEN "):
+        send_and_close(sel, clients, state.conn, b"ERR bad_request\n")
+        return
+
+    payload = raw[5:]
+    if len(payload) > MAX_URL_LEN:
+        log_msg(f"REJECTED oversized_url peer_pid={state.peer_pid} len={len(payload)}")
+        send_and_close(sel, clients, state.conn, b"ERR invalid_url\n")
+        return
+
+    try:
+        url = payload.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        log_msg(f"REJECTED non-utf8 payload peer_pid={state.peer_pid}")
+        send_and_close(sel, clients, state.conn, b"ERR invalid_url\n")
+        return
+
+    if not validate_url(url):
+        log_msg(f"REJECTED invalid_url peer_pid={state.peer_pid} url={redact_url(url)}")
+        send_and_close(sel, clients, state.conn, b"ERR invalid_url\n")
+        return
+
+    try:
+        proc = spawn_browser(url, state.peer_pid)
+        active_procs.append(proc)
+        send_and_close(sel, clients, state.conn, b"OK\n")
+    except (OSError, ValueError) as exc:
+        log_msg(f"ERROR spawn failed peer_pid={state.peer_pid} err={exc}")
+        send_and_close(sel, clients, state.conn, b"ERR spawn_failed\n")
+
+
+def accept_client(
+    srv: socket.socket,
+    sel: selectors.BaseSelector,
+    clients: dict[int, ClientState],
+) -> None:
+    try:
+        conn, _addr = srv.accept()
+    except (BlockingIOError, InterruptedError, OSError):
+        return
+
+    if len(clients) >= MAX_CLIENTS:
+        send_and_close(None, None, conn, b"ERR busy\n")
+        return
+
+    so_peercred = getattr(socket, "SO_PEERCRED", 17)
+    try:
+        cred = conn.getsockopt(socket.SOL_SOCKET, so_peercred, 12)
+        peer_pid, peer_uid, _peer_gid = struct.unpack("iII", cred)
+    except (OSError, struct.error):
+        send_and_close(None, None, conn, b"ERR unauthorized\n")
+        return
+
+    if peer_uid != os.getuid():
+        log_msg(f"REJECTED unauthorized uid={peer_uid} pid={peer_pid}")
+        send_and_close(None, None, conn, b"ERR unauthorized\n")
+        return
+
+    try:
+        conn.setblocking(False)
+        state = ClientState(
+            conn=conn,
+            deadline=time.monotonic() + CLIENT_DEADLINE_SECS,
+            peer_pid=peer_pid,
+            peer_uid=peer_uid,
+        )
+        clients[conn.fileno()] = state
+        sel.register(conn, selectors.EVENT_READ, data=state)
+    except OSError:
+        send_and_close(sel, clients, conn, None)
+
+
+def handle_client_read(
+    sel: selectors.BaseSelector,
+    clients: dict[int, ClientState],
+    state: ClientState,
+    active_procs: list[subprocess.Popen],
+) -> None:
+    try:
+        rem = MAX_LINE_BYTES - len(state.buf)
+        if rem <= 0:
+            send_and_close(sel, clients, state.conn, b"ERR invalid_url\n")
+            return
+        try:
+            chunk = state.conn.recv(rem)
+        except (BlockingIOError, InterruptedError):
+            return
+        if not chunk:
+            send_and_close(sel, clients, state.conn, None)
+            return
+
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            state.buf.extend(chunk[:nl])
+            state.saw_newline = True
+            process_request(sel, clients, state, active_procs)
+            return
+
+        state.buf.extend(chunk)
+        if len(state.buf) >= MAX_LINE_BYTES:
+            send_and_close(sel, clients, state.conn, b"ERR invalid_url\n")
+    except Exception as exc:
+        log_msg(f"ERROR client handler peer_pid={state.peer_pid} err={exc}")
+        send_and_close(sel, clients, state.conn, None)
+
+
+def reap_active(active_procs: list[subprocess.Popen]) -> None:
+    if active_procs:
+        active_procs[:] = [p for p in active_procs if p.poll() is None]
+
+
+def cmd_run() -> int:
+    ensure_sock_dir()
+    lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock_fd)
+        return 0
+
+    rotate_log_if_needed()
+
+    os.ftruncate(lock_fd, 0)
+    os.lseek(lock_fd, 0, os.SEEK_SET)
+    os.write(lock_fd, f"{os.getpid()}\n".encode("ascii"))
+
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, handle_term)
+    signal.signal(signal.SIGINT, handle_term)
+
+    try:
+        os.unlink(SOCK_PATH)
+    except FileNotFoundError:
+        pass
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old_umask = os.umask(0o177)
+    try:
+        srv.bind(SOCK_PATH)
+    finally:
+        os.umask(old_umask)
+    os.chmod(SOCK_PATH, 0o600)
+    st = os.stat(SOCK_PATH)
+    bound_id = (st.st_dev, st.st_ino)
+    srv.listen(32)
+    srv.setblocking(False)
+
+    sel = selectors.DefaultSelector()
+    sel.register(srv, selectors.EVENT_READ, data=None)
+    clients: dict[int, ClientState] = {}
+    active_procs: list[subprocess.Popen] = []
+
+    log_msg(f"STARTED pid={os.getpid()} sock={SOCK_PATH}")
+
+    try:
+        while not _stop_flag:
+            reap_active(active_procs)
+            try:
+                events = sel.select(timeout=0.2)
+            except InterruptedError:
+                continue
+
+            for key, _mask in events:
+                if key.data is None:
+                    accept_client(srv, sel, clients)
+                else:
+                    handle_client_read(sel, clients, key.data, active_procs)
+
+            now = time.monotonic()
+            expired = [st_obj for st_obj in clients.values() if now >= st_obj.deadline]
+            for st_obj in expired:
+                send_and_close(sel, clients, st_obj.conn, None)
+    finally:
+        for st_obj in list(clients.values()):
+            send_and_close(sel, clients, st_obj.conn, None)
+        try:
+            sel.unregister(srv)
+        except (KeyError, ValueError, OSError):
+            pass
+        sel.close()
+        srv.close()
+        try:
+            cur = os.stat(SOCK_PATH)
+            if (cur.st_dev, cur.st_ino) == bound_id:
+                os.unlink(SOCK_PATH)
+        except OSError:
+            pass
+        reap_active(active_procs)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+        log_msg(f"STOPPED pid={os.getpid()}")
+    return 0
+
+
+def outside_termux_cgroup() -> bool:
+    """True if this process sits in another app's cgroup (e.g. Termux:X11's), which Android
+    SIGKILLs as a whole when that app goes down."""
+    try:
+        with open("/proc/self/cgroup") as f:
+            line = next((l for l in f if l.startswith("0::")), "")
+        owner = line.rstrip("\n").rsplit("/", 1)[-1]
+        if not owner.startswith("pid_"):
+            return False
+        with open(f"/proc/{owner[4:]}/cmdline", "rb") as f:
+            return f.read().split(b"\0", 1)[0] != b"com.termux"
+    except (OSError, ValueError):
+        return False
+
+
+def ensure_via_termux() -> bool:
+    """Ask the Termux app (RunCommandService, needs allow-external-apps) to run `ensure`, so the
+    daemon is spawned in Termux's own cgroup. termux-am is fast but needs the app's am socket
+    server; plain am starts app_process and can take ~20 s on a loaded device."""
+    args = [f"{k}={os.environ[k]}" for k in ("PRX_OPEN_SOCK_DIR", "PRX_OPEN_LOG") if k in os.environ]
+    args += [sys.executable, os.path.realpath(__file__), "ensure"]
+    intent = ["startservice", "--user", "0",
+              "-n", "com.termux/com.termux.app.RunCommandService",
+              "-a", "com.termux.RUN_COMMAND",
+              "--es", "com.termux.RUN_COMMAND_PATH", os.path.join(PREFIX, "bin", "env"),
+              "--esa", "com.termux.RUN_COMMAND_ARGUMENTS", ",".join(a.replace(",", "\\,") for a in args),
+              "--ez", "com.termux.RUN_COMMAND_BACKGROUND", "true"]
+    for am, timeout in (("termux-am", 5), ("am", 60)):
+        try:
+            subprocess.run([am, *intent], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=timeout, check=True)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if ping_socket(timeout=0.3):
+                return True
+            time.sleep(0.2)
+    return False
+
+
+def spawn_daemon() -> int:
+    ensure_sock_dir()
+    ensure_log_dir()
+    fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        subprocess.Popen(
+            [sys.executable, os.path.realpath(__file__), "run"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=fd,
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        os.close(fd)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if ping_socket(timeout=0.3):
+            return 0
+        time.sleep(0.05)
+    return 1
+
+
+def cmd_ensure() -> int:
+    if ping_socket():
+        return 0
+    if outside_termux_cgroup():
+        # A daemon spawned here would die with the other app's cgroup. Hand the start to Termux in a
+        # detached helper so the caller (e.g. chrome-prx) is not blocked by a slow am.
+        subprocess.Popen(
+            [sys.executable, os.path.realpath(__file__), "ensure-bg"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return 0
+    return spawn_daemon()
+
+
+def cmd_ensure_bg() -> int:
+    if ensure_via_termux():
+        log_msg("ensure: started via Termux RunCommandService (caller outside Termux cgroup)")
+        return 0
+    if ping_socket():
+        return 0
+    log_msg("ensure: Termux RunCommandService failed; starting daemon in caller's cgroup")
+    return spawn_daemon()
+
+
+def cmd_status() -> int:
+    if ping_socket():
+        print("running")
+        return 0
+    print("stopped")
+    return 1
+
+
+def _lock_released() -> bool:
+    try:
+        fd = os.open(LOCK_PATH, os.O_RDWR)
+    except OSError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _proc_is_gone_or_zombie(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+            line = f.read()
+        rp = line.rfind(") ")
+        if rp != -1 and len(line) > rp + 2:
+            return line[rp + 2] == "Z"
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def cmd_stop() -> int:
+    try:
+        lock_fd = os.open(LOCK_PATH, os.O_RDWR)
+    except FileNotFoundError:
+        print("stopped")
+        return 0
+    except OSError as exc:
+        sys.stderr.write(f"prx-open-daemon: cannot inspect lock: {exc}\n")
+        return 1
+
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            print("stopped")
+            return 0
+        except BlockingIOError:
+            pass
+
+        # cmd_run() truncates the PID with ftruncate() and writes it again with os.write() right after
+        # taking the flock. A read in that window sees an empty file, so retry up to 6 times (0.3 s),
+        # 50 ms apart.
+        raw_pid = ""
+        for attempt in range(7):
+            if attempt:
+                time.sleep(0.05)
+            os.lseek(lock_fd, 0, os.SEEK_SET)
+            raw_pid = os.read(lock_fd, 64).decode("ascii", errors="replace").strip()
+            if raw_pid:
+                break
+        try:
+            pid = int(raw_pid)
+        except ValueError:
+            print("stopped")
+            return 0
+    finally:
+        os.close(lock_fd)
+
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            tokens = [t.decode("utf-8", errors="replace") for t in f.read().split(b"\x00") if t]
+    except OSError:
+        return 0
+
+    if not any(os.path.basename(tok) == "prx-open-daemon" for tok in tokens):
+        return 0
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return 0
+    except PermissionError as exc:
+        sys.stderr.write(f"prx-open-daemon: cannot signal pid {pid}: {exc}\n")
+        return 1
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if _proc_is_gone_or_zombie(pid) or _lock_released():
+            return 0
+        time.sleep(0.05)
+    return 1
+
+
+def main() -> int:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if cmd == "run":
+        return cmd_run()
+    if cmd == "ensure":
+        return cmd_ensure()
+    if cmd == "ensure-bg":
+        return cmd_ensure_bg()
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "stop":
+        return cmd_stop()
+    sys.stderr.write("Usage: prx-open-daemon {run|ensure|status|stop}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

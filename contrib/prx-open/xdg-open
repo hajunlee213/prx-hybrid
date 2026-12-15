@@ -1,0 +1,39 @@
+#!/bin/sh
+# xdg-open for the prx guest (Ubuntu or any other guest with the prx-open client).
+# When run under proot-prx, it passes one http(s) URL to the host prx-open-daemon bridge.
+# Inside proot, /usr/bin/xdg-open starts kde-open. Qt6, EGL and KIO load under ptrace and then
+# hang after 10 seconds (rc=124). If a KDE session bus is alive, the host KDE side may also open
+# a browser late. So under proot the wrapper exits 1 on failure and does not fall back to
+# /usr/bin/xdg-open.
+# Everything else (KDE shell apps, local files, several arguments, non-http(s) URIs) goes
+# straight to /usr/bin/xdg-open.
+REAL=/usr/bin/xdg-open
+CLIENT=/usr/local/bin/prx-open-client
+SOCK=/tmp/prx-open/socket
+
+under_proot() {
+    [ -n "${PROOT_TMP_DIR:-}" ] && return 0
+    tpid=$(awk '/^TracerPid:/ { print $2 }' /proc/self/status 2>/dev/null)
+    [ -n "$tpid" ] && [ "$tpid" != 0 ] || return 1
+    case "$(cat "/proc/$tpid/comm" 2>/dev/null)" in
+        proot*) return 0 ;;
+    esac
+    return 1
+}
+
+if [ "$#" -eq 1 ] && under_proot; then
+    case "$1" in
+        http://*|https://*)
+            if [ -S "$SOCK" ] && [ -x "$CLIENT" ]; then
+                "$CLIENT" "$1"
+                rc=$?
+                [ "$rc" -eq 0 ] && exit 0
+                echo "xdg-open: prx-open bridge rc=$rc (2=invalid URL, 3=socket I/O, 4=host spawn failed); not falling back under proot" >&2
+                exit 1
+            fi
+            echo "xdg-open: prx-open bridge socket $SOCK missing; start prx-open-daemon on the host (not falling back under proot)" >&2
+            exit 1
+            ;;
+    esac
+fi
+exec "$REAL" "$@"

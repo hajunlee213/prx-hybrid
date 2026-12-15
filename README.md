@@ -182,7 +182,7 @@ Variables prx passes to the shim internally are listed in prx(1).
     tests/         smoke tests, shim tests, emulator self-tests and fuzzers
     packaging/     build-deb.sh [debian|termux]
     scripts/       install-proot-prx.sh (fetch, build and install proot-prx)
-    contrib/       opt-in desktop helpers (prx-apps, sudo-bridge, system-bus)
+    contrib/       opt-in desktop helpers (prx-apps, prx-open, sudo-bridge, system-bus)
     examples/      example Termux launcher script
     LICENSE, NOTICE  Apache-2.0 license and upstream attribution
     .github/       CI workflow (make check, .deb build, releases)
@@ -218,6 +218,8 @@ If a prx-open daemon socket exists, `prx login` binds its directory into the gue
 1. `$PRX_OPEN_SOCK_DIR`
 2. `$PREFIX/tmp/prx-open`
 3. `$TMPDIR/prx-open`
+
+The daemon and the guest `xdg-open` wrapper are in [contrib/prx-open](contrib/prx-open/README.md): a guest program that opens an http(s) URL gets it opened on the Android side (`termux-open-url` by default).
 
 - `PRX_OPEN_AUTO=0` disables the binding.
 - Set both variables in prx's own environment, not with `-e`: prx reads them before it starts the guest.
