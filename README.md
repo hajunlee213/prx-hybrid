@@ -211,6 +211,10 @@ A static or Go binary bypasses the shim (no libc to preload, or raw syscalls), s
 
 With `proot-prx`, a proot build that accepts `--prx-escape`, a dynamically linked program started under proot is handed back to the shim and runs natively. Only static and Go programs stay traced. The escape is on when proot's `--help` offers `--prx-escape`, `proot --prx-escape-version` answers the contract prx expects (`1`), and `PRX_PROOT_ESCAPE` is not `0`. On a mismatch, or a proot with `--prx-escape` but no version answer, the escape stays off and prx warns once per login. `PRX_PROOT_ESCAPE=0` turns it off. Upstream and Termux proot keep the whole tree under ptrace.
 
+## Reference desktop
+
+Ubuntu 26.04 with KDE Plasma (KWin on Wayland), shown through the [Anland](https://github.com/lfdevs/anland-termux) display app, is the reference workload of prx-hybrid. The runtime is tested against it and it is maintained with each release. The setup lives in its own repository, [prx-ubuntu-termux](https://github.com/hajunlee213/prx-ubuntu-termux), with a one-command installer and the `puland` launcher.
+
 ## Desktop integration (optional)
 
 If a prx-open daemon socket exists, `prx login` binds its directory into the guest at `/tmp/prx-open` and `/tmp/xdg/prx-open`, so guest programs can reach the host's open bridge. prx looks for the socket (a file named `socket`) in the first of these directories that has one:
