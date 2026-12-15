@@ -5,12 +5,14 @@ BINDIR  ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share/prx
 MANDIR  ?= $(PREFIX)/share/man/man1
 CC      ?= cc
+# Extra arguments for install-proot-prx, e.g. make install-proot-prx PROOT_PRX_ARGS="--src ~/proot-prx --jobs 8"
+PROOT_PRX_ARGS ?=
 
-.PHONY: all install uninstall check lint clean pemu pemu-x64 pemu-x64-jit
+.PHONY: all install uninstall check lint clean pemu pemu-x64 pemu-x64-jit install-proot-prx check-proot-prx
 
 all:
 	@echo "Nothing to compile at install time: the shim is built per-user on first 'prx login' (or 'prx build')."
-	@echo "Targets: install, uninstall, check"
+	@echo "Targets: install, uninstall, check, install-proot-prx"
 
 # Optional: experimental user-mode emulator, a qemu-user alternative.
 #   x86_64 host  -> src/pemu.c     (aarch64 guest)
@@ -54,9 +56,24 @@ uninstall:
 	rm -f  $(DESTDIR)$(BINDIR)/prx $(DESTDIR)$(BINDIR)/pemu $(DESTDIR)$(MANDIR)/prx.1
 	rm -rf $(DESTDIR)$(DATADIR)
 
+# Build and install proot-prx (a separate GPL-2.0-or-later program from its own repository) into PREFIX.
+# It installs into the real system at PREFIX, so DESTDIR is NOT supported here.
+install-proot-prx:
+	bash scripts/install-proot-prx.sh --prefix $(PREFIX) $(PROOT_PRX_ARGS)
+
+# Compare an installed proot-prx's escape contract with PRX_ESC_CONTRACT in ./prx. Skips when not installed.
+check-proot-prx:
+	@if command -v proot-prx >/dev/null 2>&1; then \
+		want=$$(sed -n 's/^PRX_ESC_CONTRACT=\([^[:space:];#]*\).*/\1/p' prx | head -n 1); \
+		got=$$(proot-prx --prx-escape-version 2>/dev/null) || got=""; \
+		if [ -n "$$want" ] && [ "$$got" = "$$want" ]; then echo "proot-prx escape contract OK ($$got)"; \
+		else echo "proot-prx escape contract mismatch: proot-prx answers '$$got', prx expects '$$want'" >&2; exit 1; fi; \
+	else echo "proot-prx not installed, skipped"; fi
+
 lint:
 	bash -n prx
-	@if command -v shellcheck >/dev/null 2>&1; then shellcheck -S warning -s bash prx tests/smoke.sh; else echo "shellcheck not installed, skipped"; fi
+	bash -n scripts/install-proot-prx.sh
+	@if command -v shellcheck >/dev/null 2>&1; then shellcheck -S warning -s bash prx tests/smoke.sh scripts/install-proot-prx.sh; else echo "shellcheck not installed, skipped"; fi
 	$(CC) -fsyntax-only -Wall -Wno-unused-function src/ldpatch.c
 	$(CC) -fsyntax-only -Wall -Wextra -ffreestanding src/prx.c
 	$(CC) -fsyntax-only -Wall -Wextra -Wno-unused-function -ffreestanding -DPRX_NO_SECCOMP src/prx.c
@@ -65,7 +82,7 @@ lint:
 	@if [ "$$(uname -m)" != aarch64 ]; then $(CC) -fsyntax-only -Wall -DPEMU_JIT_EMBED src/pemu_x64.c; fi
 	@if [ "$$(uname -m)" = x86_64 ]; then $(CC) -fsyntax-only -Wall src/pemu.c; fi
 
-check: lint
+check: lint check-proot-prx
 	bash tests/smoke.sh
 	@if [ "$$(uname -m)" = x86_64 ]; then \
 		if command -v python3 >/dev/null 2>&1; then $(MAKE) --no-print-directory pemu && python3 tests/pemu_test.py ./pemu && python3 tests/pemu_fuzz.py ./pemu 200 1; fi; \

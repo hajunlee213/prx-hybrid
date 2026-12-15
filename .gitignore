@@ -4,6 +4,8 @@
 *.a
 *.deb
 /pemu
+/pemu-x64
+/pemu-x64-jit
 /build/
 /dist/
 
