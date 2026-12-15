@@ -1,0 +1,18 @@
+# Build outputs
+*.o
+*.so
+*.a
+*.deb
+/pemu
+/build/
+/dist/
+
+# Local logs and scratch files
+*.log
+*.orig
+*.rej
+*.swp
+*~
+
+# Maintainer's private working notes (kept outside the public repository)
+/docs/hajun/
