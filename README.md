@@ -4,7 +4,7 @@ prx-hybrid is a fork of [prx](https://github.com/HilmiRidho/prx) by HilmiCode (A
 
 `prx` is a user-space container / path-translation engine (glibc rootfs, no root needed). It runs a glibc-based Linux root filesystem as an unprivileged user, without root, namespaces or ptrace. Paths are translated by an `LD_PRELOAD` shim, and the guest's dynamic loader and libc are patched at run time. prx-hybrid adds two fallbacks for code the shim cannot see: an in-process patcher (svcpatch) and a proot-based route with the proot-prx escape.
 
-Current version: **1.0.1** (see [Changelog](#changelog)).
+Current version: **1.1.0** (see [Changelog](#changelog)).
 
 ## Architecture
 
@@ -244,7 +244,9 @@ The daemon and the guest `xdg-open` wrapper are in [contrib/prx-open](contrib/pr
 
 ## Changelog
 
-### Unreleased
+### 1.1.0 (2026-12-15)
+
+First release as prx-hybrid. Adds the proot-prx installer (`make install-proot-prx`), the `contrib/prx-open` and `contrib/pipewire` helpers, and the fixes below.
 
 - **Added:** `prx login` exports `PRX=1` inside the guest (issue #14), so guest tools can detect a prx container and skip nested sandboxes; `-e PRX=0` overrides it.
 - **Changed:** the default guest `PATH` starts with `$HOME/.local/bin` (issue #14), so non-login shells such as `bash -c` find user-installed tools; `-e PATH=...` overrides it.

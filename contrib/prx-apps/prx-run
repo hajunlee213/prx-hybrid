@@ -50,7 +50,7 @@ APP_LC_ALL="${PRX_APP_LC_ALL:-${PRX_APP_LANG:-ko_KR.UTF-8}}"
 NOGPU="${PRX_NOGPU:-0}"
 # Display mode: auto (default) | x11 | wayland. auto = native Wayland when the compositor socket
 # ($PFX/tmp/run/wayland-0, tnland/Anland KWin) exists, otherwise X11 (Termux:X11 or Xwayland).
-# Wayland is the default since 2026-12-11: guest GPU compositing uses PRX_VIRT_DRM=1 + ANGLE GLES + linear
+# Wayland is the default: guest GPU compositing uses PRX_VIRT_DRM=1 + ANGLE GLES + linear
 # dmabuf, and Korean input goes through zwp_text_input_v3. X11 stays available via --x11 / PRX_APP_DISPLAY=x11.
 DISPLAY_MODE="${PRX_APP_DISPLAY:-auto}"
 KGSL_DEV="${PRX_KGSL_DEV:-/dev/kgsl-3d0}"   # overridable for tests only
@@ -117,7 +117,7 @@ elif [ -d /tmp/.X11-unix ]; then
   X11_SOCK_DIR=/tmp/.X11-unix
 fi
 
-# X 디스플레이 번호: DISPLAY 에 맞는 소켓이 없으면 있는 소켓 중 첫 번째.
+# X display number: if no socket matches DISPLAY, use the first socket that exists.
 x11_num="${DISPLAY:-:0}"; x11_num="${x11_num##*:}"; x11_num="${x11_num%%.*}"
 case "$x11_num" in ''|*[!0-9]*) x11_num=0 ;; esac
 if [ -n "$X11_SOCK_DIR" ] && [ ! -S "$X11_SOCK_DIR/X$x11_num" ]; then
@@ -187,7 +187,7 @@ dbus_clean_stale() {
   rm -f "$SOCK_HOST" "$PID_HOST"
 }
 
-# 게스트 바인드 대상은 rootfs 안에 있어야 하므로 호스트에서 빈 파일을 미리 만든다.
+# The guest bind target must exist inside the rootfs, so create an empty file on the host first.
 ensure_bind_target() {
   [ -e "$1" ] && return 0
   mkdir -p "$(dirname "$1")" && : > "$1"
@@ -359,7 +359,7 @@ run_helper_ensure prx-sudo-daemon
 
 binds=()
 [ -n "$X11_SOCK_DIR" ] && binds+=(-b "$X11_SOCK_DIR:/tmp/.X11-unix")
-# nimf 소켓 위치: Termux:X11 세션은 $PFX/tmp/nimf, Anland KWin(Wayland) 세션은 XDG_RUNTIME_DIR 이 $PFX/tmp/run 이라 $PFX/tmp/run/nimf.
+# nimf socket location: the Termux:X11 session uses $PFX/tmp/nimf; the Anland KWin (Wayland) session has XDG_RUNTIME_DIR set to $PFX/tmp/run, so it uses $PFX/tmp/run/nimf.
 nimf_dir=""
 for d in "$PFX/tmp/run/nimf" "$PFX/tmp/nimf"; do
   [ -S "$d/socket" ] && { nimf_dir="$d"; break; }
@@ -383,13 +383,13 @@ if [ "${PRX_APP_EXTRA_BINDS+set}" = set ]; then
   done
 fi
 
-# Wayland (Anland KWin): 호스트 Wayland/PulseAudio 소켓이 있을 때만 게스트 /tmp/xdg 로 바인드한다.
+# Wayland (Anland KWin): bind the host Wayland/PulseAudio socket into guest /tmp/xdg only when it exists.
 if [ "$WAYLAND" = 1 ]; then
   ensure_bind_target "$ROOTFS/tmp/xdg/wayland-0"
   binds+=(-b "$PFX/tmp/run/wayland-0:/tmp/xdg/wayland-0")
 fi
-# X 쿠키: Anland KWin 의 Xwayland 는 인증이 필요하다. chrome-prx 와 같은 방식으로 FamilyWild(ffff) 사본을
-# 만들어 게스트 /tmp/xdg/Xauthority 로 바인드한다. 쿠키가 없으면(termux-x11 -ac) 아무것도 하지 않는다.
+# X cookie: Anland KWin's Xwayland requires authentication. As chrome-prx does, make a copy with
+# FamilyWild (ffff) and bind it into the guest as /tmp/xdg/Xauthority. If there is no cookie (termux-x11 -ac), do nothing.
 XAUTH_ENV=()
 if [ "$WAYLAND" = 0 ] && [ "$HAVE_WL" = 1 ]; then
   xauth_src=""
@@ -454,14 +454,14 @@ envs=(
   "CHROME_OZONE=$MODE_NAME" "CLAUDE_OZONE=$MODE_NAME" "ANTIGRAVITY_OZONE=$MODE_NAME"
   "NO_AT_BRIDGE=1"
   "PULSE_SERVER=$pulse_server"
-  # 공통: prx 게스트에는 /dev/fuse(AppImage FUSE 마운트)와 userns/setuid 샌드박스가 없다.
+  # Common: the prx guest has no /dev/fuse (AppImage FUSE mount) and no userns/setuid sandbox.
   "APPIMAGE_EXTRACT_AND_RUN=1"
   "ELECTRON_DISABLE_SANDBOX=${ELECTRON_DISABLE_SANDBOX:-1}"
   "QTWEBENGINE_DISABLE_SANDBOX=1"
   "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1"
 )
-# 입력기: nimf 소켓이 실제로 있을 때만 nimf 를 쓴다 (tnland/Termux:X11 호환, 소켓 없으면 nimf 를 강제하지 않는다).
-# 소켓이 없으면 호스트/세션이 지정한 IM 값(fcitx 등)만 게스트로 넘긴다.
+# Input method: use nimf only when its socket actually exists (compatible with tnland/Termux:X11; nimf is not forced when there is no socket).
+# Without the socket, only the IM value set by the host/session (e.g. fcitx) is passed to the guest.
 NIMF_SOCK=0
 [ -n "$nimf_dir" ] && [ -S "$nimf_dir/socket" ] && NIMF_SOCK=1
 if [ "$NIMF_SOCK" = 1 ]; then
@@ -498,7 +498,7 @@ else
     "MESA_LOADER_DRIVER_OVERRIDE=llvmpipe"
   )
 fi
-# Vulkan ICD (freedreno/kgsl): GPU 모드이고 LIBGL_ALWAYS_SOFTWARE!=1 이고 게스트에 ICD 파일이 있을 때만 지정한다.
+# Vulkan ICD (freedreno/kgsl): set only in GPU mode, when LIBGL_ALWAYS_SOFTWARE!=1, and when the ICD file exists in the guest.
 FREEDRENO_ICD=/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json
 if [ "$GPU" = 1 ] && [ "${LIBGL_ALWAYS_SOFTWARE:-}" != 1 ] && [ -e "$ROOTFS$FREEDRENO_ICD" ]; then
   envs+=("VK_DRIVER_FILES=$FREEDRENO_ICD" "VK_ICD_FILENAMES=$FREEDRENO_ICD")
@@ -512,9 +512,9 @@ if [ "$WAYLAND" = 1 ]; then
   fi
 else
   envs+=(${XAUTH_ENV[@]+"${XAUTH_ENV[@]}"})
-  # Anland KWin 의 Xwayland: 게스트 GPU 버퍼(KGSL dma-buf)를 DRI3 로 넘기면 glamor 가 가져오지 못한다
-  # (kwin 로그 "failed to import KGSL DRI3 dma-buf", 화면 잔상/떨림, wgpu 앱 segfault). DRI3 를 피해 소프트웨어 전송으로 보낸다.
-  # WGPU_BACKEND=vulkan: wgpu 가 GL(EGL, DRM 장치 없음)을 건드리다 죽지 않게 한다 (ArtCraft, 2026-12-10).
+  # Anland KWin's Xwayland: if guest GPU buffers (KGSL dma-buf) are passed over DRI3, glamor cannot import them
+  # (kwin log "failed to import KGSL DRI3 dma-buf", screen ghosting/tearing, wgpu app segfault). Avoid DRI3 and send through a software transfer instead.
+  # WGPU_BACKEND=vulkan: keep wgpu from crashing while touching GL (EGL, no DRM device) (ArtCraft).
   if [ "$HAVE_WL" = 1 ]; then
     envs+=("MESA_VK_WSI_DEBUG=sw" "LIBGL_DRI3_DISABLE=1")
     [ "$GPU" = 1 ] && envs+=("WGPU_BACKEND=vulkan")
