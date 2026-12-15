@@ -250,6 +250,18 @@ Desktop integration (optional). Directory that holds the \fBprx-open\fR daemon
 socket (a file named \fIsocket\fR) for the automatic bind described under
 \fBPRX_OPEN_AUTO\fR. Checked first; then \fI$PREFIX/tmp/prx-open\fR and
 \fI$TMPDIR/prx-open\fR. Set it in prx's own environment, not with \fB\-e\fR.
+.SS Set in the guest
+.TP
+.B PRX
+Set to 1 by \fBprx login\fR and exported inside the guest, so guest tools can
+detect a prx container and skip their nested user-namespace or \fBbwrap\fR
+sandboxes. Pass \fB\-e PRX=0\fR to override it for one login.
+.TP
+.B PATH
+The default guest \fBPATH\fR is
+\fI$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\fR.
+The first entry is there because non-login, non-interactive shells (such as
+\fBbash \-c\fR) do not read the guest \fI.bashrc\fR. \fB\-e PATH=...\fR replaces it.
 .SS Debugging
 .TP
 .B PRX_SVCPATCH_DEBUG
@@ -260,7 +272,10 @@ environment when set there.
 .B \-\-trace
 Syscall and seccomp tracing for \fBprx login\fR; see \fBCOMMANDS\fR.
 .SS Internal
-Set by \fBprx\fR and passed to the shim. Not for users.
+Set by \fBprx\fR and passed to the shim. Not for users. Some hold host path
+strings, such as \fI/data/data/com.termux/files/usr/tmp\fR; the shim and proot
+need them for re-exec, but the host directory itself is not reachable from the
+guest (\fBENOENT\fR).
 .TP
 .B PRX_PROOT_TMP
 The host-writable directory handed to proot as its temporary directory, taken

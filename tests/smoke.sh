@@ -536,6 +536,15 @@ w="$(TMPDIR="$T/tmpx" nlaunch pn "$T/mock/proot-nd" --no-proot-fallback)"
 if echo "$w" | grep -qxF "PRX_PROOT_TMP=$T/tmpx"; then ok "PRX_PROOT_TMP passed under --no-proot-fallback"; else fail "PRX_PROOT_TMP passed under --no-proot-fallback ($w)"; fi
 if echo "$w" | grep -qE '^PRX_PROOT(_NODEREF)?='; then fail "--no-proot-fallback still sets proot variables ($w)"; else ok "--no-proot-fallback sets no proot variables"; fi
 
+# PRX=1 and the default guest PATH (issue #14): PRX=1 is exported, $HOME/.local/bin leads PATH (non-login shells
+# do not read ~/.bashrc), and -e comes after the defaults so it wins (the last word of a name is the value)
+DEF_PATH='PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+w="$(nlaunch pn "$T/mock/proot-plain")"
+if [ "$(echo "$w" | grep '^PRX=' | tail -n 1)" = PRX=1 ] && echo "$w" | grep -qxF "$DEF_PATH"; then ok "login exports PRX=1 and the default guest PATH leads with /root/.local/bin"; else fail "login exports PRX=1 and the default guest PATH leads with /root/.local/bin ($w)"; fi
+w="$(nlaunch pn "$T/mock/proot-plain" -e PRX=0 -e PATH=/custom/bin)"
+if [ "$(echo "$w" | grep '^PRX=' | tail -n 1)" = PRX=0 ]; then ok "-e PRX=0 overrides the default PRX=1"; else fail "-e PRX=0 overrides the default PRX=1 ($w)"; fi
+if [ "$(echo "$w" | grep '^PATH=' | tail -n 1)" = PATH=/custom/bin ]; then ok "-e PATH=/custom/bin overrides the default guest PATH"; else fail "-e PATH=/custom/bin overrides the default guest PATH ($w)"; fi
+
 # QEMU sessions run the guest through qemu, not proot: no proot variables at all
 mkroot pq ld-linux.so.2
 printf '#!%s\nexit 0\n' "$SH_BIN" > "$T/qstub"; chmod +x "$T/qstub"

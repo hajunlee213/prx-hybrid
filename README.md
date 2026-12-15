@@ -128,6 +128,8 @@ Always pass `--sha256`; without it the archive's integrity is not verified. See 
 | `PEMU_JIT` | `0` disables the pemu JIT (pass with `-e PEMU_JIT=0`). |
 | `CC` | C compiler used to build the shim. |
 
+Set inside the guest by `prx login` (not a host variable): `PRX=1` tells guest tools that they run in a prx container, so they can skip nested user-namespace or `bwrap` sandboxes. The default guest `PATH` is `$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`; the `$HOME/.local/bin` entry is there because non-login shells (such as `bash -c`) do not read `~/.bashrc`. `-e PRX=0` and `-e PATH=...` override both defaults.
+
 Desktop integration knobs (`PRX_OPEN_AUTO`, `PRX_OPEN_SOCK_DIR`) are described in [Desktop integration](#desktop-integration-optional).
 
 Debugging: `PRX_SVCPATCH_DEBUG`, `--trace`.
@@ -189,7 +191,8 @@ If a prx-open daemon socket exists, `prx login` binds its directory into the gue
 - glibc rootfs only (no musl). A rootfs of the other architecture needs `qemu-user` (or pemu); i386 needs `qemu-i386`.
 - Guest PAM is `pam_permit` and `sudo` is `NOPASSWD`. Do not run untrusted code in it.
 - With `--no-root-id`, `sudo` fails in processes on the proot fallback that have no shim (for example children of a dynamic Go program). An opt-in workaround is the sudo bridge in `contrib/sudo-bridge/`.
-- Namespaces: on Android, creating user, mount or PID namespaces fails for an app (EINVAL or EPERM); under the proot fallback the call may report success without effect. Tools that sandbox their children this way may fail. Issue #2 reported `fork/exec .../language_server: operation not permitted` from Antigravity with its terminal sandbox (`enableTerminalSandbox`) on; it was not reproduced. If it happens, turn that sandbox off.
+- Namespaces: reproduced on an Android 5.10 aarch64 kernel (issue #14). The kernel has no unprivileged user namespaces (`unshare(CLONE_NEWUSER)` → `EINVAL`) and no landlock (syscall 444 → `ENOSYS`); a non-root process cannot create `CLONE_NEWNS`, `PID`, `IPC`, `NET` or `UTS` namespaces (`EPERM`). So `bwrap` fails (`Creating new namespace failed: Operation not permitted`, or `kernel does not support user namespaces` with `--unshare-user`), and Antigravity's terminal sandbox fails with `fork/exec .../language_server: operation not permitted` (also reported in issue #2). Under the proot fallback, namespace syscalls may report success without any real isolation, so do not rely on them as a boundary. Check `PRX=1` in the guest and, when it is set, turn the nested sandbox off: use `--no-bwrap` for tools that take it, or `BypassSandbox: true` for Antigravity's terminal.
+- Internal `PRX_*` variables (`PRX_PROOT_TMP`, `PRX_BIND`) can contain host path strings such as `/data/data/com.termux/files/usr/tmp`. The shim and proot need them for re-exec. The host directory itself is not reachable from the guest (`ENOENT`).
 - No systemd and no logind: systemd cannot be PID 1 inside an Android app, so nothing starts the System D-Bus or system services. A desktop session can start the bus itself and activate polkit and PackageKit (gnome-software, `pkcon`) with the opt-in files in `contrib/system-bus/`.
 - Loader patching depends on glibc machine code and may fail on some versions.
 - With proot 5.4.0 on some newer kernels (seen on Linux 7.0), proot's seccomp acceleration makes the proot fallback exit with status 255 and no message. Pass `-e PROOT_NO_SECCOMP=1` to `prx login`; setting it in the host environment is not forwarded to proot.
@@ -198,6 +201,8 @@ If a prx-open daemon socket exists, `prx login` binds its directory into the gue
 
 ### Unreleased
 
+- **Added:** `prx login` exports `PRX=1` inside the guest (issue #14), so guest tools can detect a prx container and skip nested sandboxes; `-e PRX=0` overrides it.
+- **Changed:** the default guest `PATH` starts with `$HOME/.local/bin` (issue #14), so non-login shells such as `bash -c` find user-installed tools; `-e PATH=...` overrides it.
 - **Fixed:** `/proc/self/exe` (`PRX_SELF_EXE`) now resolves symlinks to the canonical guest path while preserving `argv[0]`, fixing resource lookups (such as Chromium/Electron `icudtl.dat`) for symlink-invoked programs (issue #3).
 - **Fixed:** `libpath-<name>` cache (format `# prx-libpath-v2`, old caches rebuilt automatically) excludes non-ELF `.so` text stubs (such as Electron `resources/hidden-gpu-drivers`) and app-private Chromium/Electron bundle directories (`resources.pak`/`icudtl.dat`); `build_libpath` expands `$ORIGIN`/`${ORIGIN}` in `DT_RUNPATH`/`DT_RPATH`.
 - **Added:** automatic Chromium/Electron/CEF compatibility in the shim (`PRX_CHROMIUM_COMPAT`, default `1`; `PRX_CHROMIUM_FLAGS`): detected main binaries automatically receive `--no-sandbox` and optional session flags without per-app wrappers or `.desktop` edits (issue #3).

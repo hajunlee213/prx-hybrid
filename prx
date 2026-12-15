@@ -1334,7 +1334,8 @@ env -i
 HOME="$home_val" USER="$user_val" LOGNAME="$user_val" SHELL="$gshell"
 TERM="${TERM:-xterm-256color}" LANG="$LANGV"
 LOCPATH="$R/usr/lib/locale" GCONV_PATH="$GCONV"
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH="${home_val%/}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+PRX=1
 PRX_ROOTFS="$R" PRX_SHIM="$SHIM" PRX_LIBPATH="$LP" PRX_BIND="$binds"
 PRX_SESSION="$tok" PRX_SELF_EXE="$self_exe"
 PRX_DNS="$cur_dns" PRX_FAKEROOT="$fake" PRX_VUSER="$vuser"
