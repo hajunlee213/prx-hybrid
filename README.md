@@ -182,7 +182,7 @@ Variables prx passes to the shim internally are listed in prx(1).
     tests/         smoke tests, shim tests, emulator self-tests and fuzzers
     packaging/     build-deb.sh [debian|termux]
     scripts/       install-proot-prx.sh (fetch, build and install proot-prx)
-    contrib/       opt-in desktop helpers (prx-apps, prx-open, sudo-bridge, system-bus)
+    contrib/       opt-in desktop helpers (pipewire, prx-apps, prx-open, sudo-bridge, system-bus)
     examples/      example Termux launcher script
     LICENSE, NOTICE  Apache-2.0 license and upstream attribution
     .github/       CI workflow (make check, .deb build, releases)
@@ -238,6 +238,7 @@ The daemon and the guest `xdg-open` wrapper are in [contrib/prx-open](contrib/pr
 - Namespaces: reproduced on an Android 5.10 aarch64 kernel (issue #14). The kernel has no unprivileged user namespaces (`unshare(CLONE_NEWUSER)` → `EINVAL`) and no landlock (syscall 444 → `ENOSYS`); a non-root process cannot create `CLONE_NEWNS`, `PID`, `IPC`, `NET` or `UTS` namespaces (`EPERM`). So `bwrap` fails (`Creating new namespace failed: Operation not permitted`, or `kernel does not support user namespaces` with `--unshare-user`), and Antigravity's terminal sandbox fails with `fork/exec .../language_server: operation not permitted` (also reported in issue #2). Under the proot fallback, namespace syscalls may report success without any real isolation, so do not rely on them as a boundary. Check `PRX=1` in the guest and, when it is set, turn the nested sandbox off: use `--no-bwrap` for tools that take it, or `BypassSandbox: true` for Antigravity's terminal.
 - Internal `PRX_*` variables (`PRX_PROOT_TMP`, `PRX_BIND`) can contain host path strings such as `/data/data/com.termux/files/usr/tmp`. The shim and proot need them for re-exec. The host directory itself is not reachable from the guest (`ENOENT`).
 - No systemd and no logind: systemd cannot be PID 1 inside an Android app, so nothing starts the System D-Bus or system services. A desktop session can start the bus itself and activate polkit and PackageKit (gnome-software, `pkcon`) with the opt-in files in `contrib/system-bus/`.
+- No RTKit and `RLIMIT_RTTIME` is 0: a program that makes a thread real-time is killed with `SIGKILL`. For PipeWire clients (desktop audio), turn the RT module off with the file in `contrib/pipewire/`.
 - Loader patching depends on glibc machine code and may fail on some versions.
 - With proot 5.4.0 on some newer kernels (seen on Linux 7.0), proot's seccomp acceleration makes the proot fallback exit with status 255 and no message. Pass `-e PROOT_NO_SECCOMP=1` to `prx login`; setting it in the host environment is not forwarded to proot.
 

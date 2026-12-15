@@ -51,7 +51,7 @@ peer's prx identity (`1cb15cd`), and SCM_CREDENTIALS resent without forged ids u
 | `org.freedesktop.timedate1.service` | `/usr/local/share/dbus-1/system-services/` (mode 644) | Activation file for the stub (`User=root`, `Exec=` the stub) |
 | `org.freedesktop.timedate1.conf` | `/etc/dbus-1/system.d/org.freedesktop.timedate1.conf` | Bus policy that lets clients call the stub |
 | `test-isolated-bus.sh` | not installed; run it in the guest | Isolated check (private bus under `mktemp -d`) |
-| `session-start-snippet.sh` | into the guest script that starts the desktop | Starts the bus, sets `GSK_RENDERER=cairo` |
+| `session-start-snippet.sh` | `/usr/local/libexec/prx-system-bus-start` (mode 755), run before the desktop starts; or paste it into the session script | Starts the System D-Bus if it does not answer |
 
 ## Install
 
