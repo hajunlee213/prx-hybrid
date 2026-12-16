@@ -124,8 +124,13 @@ if [ -n "$X11_SOCK_DIR" ] && [ ! -S "$X11_SOCK_DIR/X$x11_num" ]; then
   for s in "$X11_SOCK_DIR"/X[0-9]*; do [ -S "$s" ] && { x11_num="${s##*/X}"; break; }; done
 fi
 
+# Wayland socket: the host compositor socket ($PFX/tmp/run/wayland-0, Anland/tnland KWin); if it is
+# missing, a compositor running inside the guest (e.g. KWin started by puland) at
+# $ROOTFS/run/user/UID/wayland-0.
+WL_SOCK="$PFX/tmp/run/wayland-0"
+[ -S "$WL_SOCK" ] || { [ -S "$ROOTFS/run/user/$(id -u)/wayland-0" ] && WL_SOCK="$ROOTFS/run/user/$(id -u)/wayland-0"; }
 HAVE_WL=0
-[ -S "$PFX/tmp/run/wayland-0" ] && HAVE_WL=1
+[ -S "$WL_SOCK" ] && HAVE_WL=1
 
 case "$DISPLAY_MODE" in
   auto|x11|wayland) ;;
@@ -135,7 +140,7 @@ esac
 WAYLAND=$HAVE_WL                       # auto and wayland: Wayland when the compositor socket exists
 [ "$DISPLAY_MODE" = x11 ] && WAYLAND=0
 if [ "$ACTION" = run ] && [ "$DISPLAY_MODE" = wayland ] && [ "$HAVE_WL" = 0 ]; then
-  echo "prx-run: warning: wayland requested but no $PFX/tmp/run/wayland-0; using X11" >&2
+  echo "prx-run: warning: wayland requested but no Wayland socket ($PFX/tmp/run/wayland-0 or guest run/user/UID/wayland-0); using X11" >&2
 fi
 # Mode name for the guest app wrappers (chrome-session, claude-session, antigravity-session read <APP>_OZONE)
 # and for XDG_SESSION_TYPE.
@@ -249,9 +254,9 @@ ensure_shared_dbus() {
     local dbus_binds=() bus_env=()
     if [ "$DBUS_MODE" = wayland ]; then
       bus_env=(WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland)
-      if [ -S "$PFX/tmp/run/wayland-0" ]; then
+      if [ -S "$WL_SOCK" ]; then
         ensure_bind_target "$ROOTFS/tmp/xdg/wayland-0"
-        dbus_binds+=(-b "$PFX/tmp/run/wayland-0:/tmp/xdg/wayland-0")
+        dbus_binds+=(-b "$WL_SOCK:/tmp/xdg/wayland-0")
       fi
     else
       bus_env=("DISPLAY=:$x11_num" XDG_SESSION_TYPE=x11)
@@ -386,7 +391,7 @@ fi
 # Wayland (Anland KWin): bind the host Wayland/PulseAudio socket into guest /tmp/xdg only when it exists.
 if [ "$WAYLAND" = 1 ]; then
   ensure_bind_target "$ROOTFS/tmp/xdg/wayland-0"
-  binds+=(-b "$PFX/tmp/run/wayland-0:/tmp/xdg/wayland-0")
+  binds+=(-b "$WL_SOCK:/tmp/xdg/wayland-0")
 fi
 # X cookie: Anland KWin's Xwayland requires authentication. As chrome-prx does, make a copy with
 # FamilyWild (ffff) and bind it into the guest as /tmp/xdg/Xauthority. If there is no cookie (termux-x11 -ac), do nothing.
