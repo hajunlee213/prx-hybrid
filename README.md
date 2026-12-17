@@ -59,7 +59,7 @@ For the design history, see [docs/design.md](docs/design.md).
 - Linux on x86_64 or aarch64 (including Termux on Android).
 - `bash` 4.3+, `coreutils`, `tar`, `findutils`, `sed`, `grep`.
 - `gcc` or `clang` (compiles the shim).
-- `proot-prx`: the supported fallback for static programs (see [proot fallback](#proot-fallback)). Install it with `make install-proot-prx PREFIX=...` (see [Install](#install)). To build it by hand, use the [prx-escape fork of PRoot](https://github.com/hajunlee213/proot-prx) (branch `prx-escape`) and install the binary as `proot-prx` in `PATH`.
+- `proot-prx`: the supported fallback for static programs (see [proot fallback](#proot-fallback)). Install it with `make install-proot-prx PREFIX=...` (see [Install](#install)). To build it by hand, use the [prx-escape fork of PRoot](https://github.com/hjlee213/proot-prx) (branch `prx-escape`) and install the binary as `proot-prx` in `PATH`.
   - prx checks the build with `proot-prx --prx-escape-version`, which must print the escape contract prx expects (`1`). Any other answer turns the escape off with a warning. Rebuild `proot-prx` after updating prx or proot-prx.
   - Upstream `proot` also works, in a degraded mode: static programs and everything they start stay fully traced under ptrace, which is slower. prx warns about it once per `prx login`; `PRX_PROOT_ESCAPE=0` silences the warning.
   - Without any proot, static programs run on the host without path translation.
@@ -76,7 +76,7 @@ From source, with the proot-prx fallback (recommended):
     make install-proot-prx PREFIX="$HOME/.local"          # proot-prx and its loader
     prx build                                             # shim, loader patcher, emulator
 
-`make install-proot-prx` runs `scripts/install-proot-prx.sh`. It clones [proot-prx](https://github.com/hajunlee213/proot-prx) into `~/.cache/prx/proot-prx`, builds it, installs `$PREFIX/bin/proot-prx` and `$PREFIX/libexec/proot-prx/loader`, and checks `proot-prx --prx-escape-version` against the contract (`1`). When the script runs directly, it also takes `--src DIR`, `--repo URL`, `--ref REF`, `--jobs N` and `--dry-run`.
+`make install-proot-prx` runs `scripts/install-proot-prx.sh`. It clones [proot-prx](https://github.com/hjlee213/proot-prx) into `~/.cache/prx/proot-prx`, builds it, installs `$PREFIX/bin/proot-prx` and `$PREFIX/libexec/proot-prx/loader`, and checks `proot-prx --prx-escape-version` against the contract (`1`). When the script runs directly, it also takes `--src DIR`, `--repo URL`, `--ref REF`, `--jobs N` and `--dry-run`.
 
 Build dependencies:
 
@@ -213,7 +213,7 @@ With `proot-prx`, a proot build that accepts `--prx-escape`, a dynamically linke
 
 ## Reference desktop
 
-Ubuntu 26.04 with KDE Plasma (KWin on Wayland), shown through the [Anland](https://github.com/lfdevs/anland-termux) display app, is the reference workload of prx-hybrid. The runtime is tested against it and it is maintained with each release. The setup lives in its own repository, [prx-ubuntu-termux](https://github.com/hajunlee213/prx-ubuntu-termux), with a one-command installer and the `puland` launcher.
+Ubuntu 26.04 with KDE Plasma (KWin on Wayland), shown through the [Anland](https://github.com/lfdevs/anland-termux) display app, is the reference workload of prx-hybrid. The runtime is tested against it and it is maintained with each release. The setup lives in its own repository, [prx-ubuntu-termux](https://github.com/hjlee213/prx-ubuntu-termux), with a one-command installer and the `puland` launcher.
 
 ## Desktop integration (optional)
 
@@ -274,4 +274,4 @@ First release as prx-hybrid. Adds the proot-prx installer (`make install-proot-p
 
 prx-hybrid is licensed under the Apache License 2.0, see [LICENSE](LICENSE). [NOTICE](NOTICE) gives the upstream attribution to prx (HilmiCode, Apache-2.0) and lists the changes from upstream.
 
-proot-prx is a separate program, not part of this project. It is licensed under GPL-2.0-or-later (a fork of termux/proot) and lives in its own repository, [hajunlee213/proot-prx](https://github.com/hajunlee213/proot-prx). `make install-proot-prx` fetches and builds it on your machine. prx runs it only as a separate process (via `execve`) and never includes its source. This repository contains no GPL code.
+proot-prx is a separate program, not part of this project. It is licensed under GPL-2.0-or-later (a fork of termux/proot) and lives in its own repository, [hjlee213/proot-prx](https://github.com/hjlee213/proot-prx). `make install-proot-prx` fetches and builds it on your machine. prx runs it only as a separate process (via `execve`) and never includes its source. This repository contains no GPL code.

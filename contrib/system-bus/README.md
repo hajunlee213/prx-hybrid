@@ -7,9 +7,9 @@ polkit 126, PackageKit 1.3.1, gnome-software 48.3) with the prx11 XFCE stack, an
 (`ubuntu` rootfs, dbus 1.16.2, polkit 126, KF6 KCM/PowerDevil helpers) with the `puland` Plasma stack
 (issue #6).
 
-It needs a prx whose shim has these fixes: the capget version probe (`190e959`), SO_PEERCRED mapped to the
-peer's prx identity (`1cb15cd`), and SCM_CREDENTIALS resent without forged ids under `--no-root-id`
-(`9fcea52`).
+It needs a prx whose shim has these fixes: the capget version probe (`008dece`), SO_PEERCRED mapped to the
+peer's prx identity (`c14444e`), and SCM_CREDENTIALS resent without forged ids under `--no-root-id`
+(`e02eeba`).
 
 ## How it works
 

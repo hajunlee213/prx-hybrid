@@ -3,7 +3,7 @@
 # that prx uses as its static-program fallback (prx --prx-escape).
 #
 # proot-prx is a SEPARATE program, licensed GPL-2.0-or-later, developed in its
-# own repository (default: https://github.com/hajunlee213/proot-prx.git).
+# own repository (default: https://github.com/hjlee213/proot-prx.git).
 # This script only clones (or reuses an existing checkout of) that repository,
 # builds it and installs its binaries. prx never vendors proot-prx source; it
 # only runs proot-prx as a separate process.
@@ -12,7 +12,7 @@
 #        [--repo URL] [--ref REF] [--jobs N] [--dry-run] [-h|--help]
 set -eu
 
-DEFAULT_REPO=https://github.com/hajunlee213/proot-prx.git
+DEFAULT_REPO=https://github.com/hjlee213/proot-prx.git
 DEFAULT_REF=prx-escape
 
 PREFIX_DIR=${PREFIX:-$HOME/.local}
@@ -33,7 +33,7 @@ its own repository; prx only runs it as a separate process.
 Options:
   --prefix DIR   install prefix (default: $PREFIX if set, else $HOME/.local)
   --src DIR      build from an existing proot-prx checkout instead of cloning
-  --repo URL     git repository to clone (default: https://github.com/hajunlee213/proot-prx.git)
+  --repo URL     git repository to clone (default: https://github.com/hjlee213/proot-prx.git)
   --ref REF      branch, tag or commit to build (default: prx-escape)
   --jobs N       parallel make jobs (default: 4)
   --dry-run      print the commands and change nothing

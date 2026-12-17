@@ -2,7 +2,7 @@
 
 This page records how prx's fallback design came about: the problem, the options that were considered, what was built, and what was measured. It is a decision record for developers working on this repository. For the user-facing routing summary, see the README and `man prx.1`.
 
-Commit hashes refer to this repository. The history sections describe the code at `b7e42eb` (svcpatch) on top of `f6c7ee0` (proot escape). Section 7 describes the current routing, after the identity cleanup (W2).
+Commit hashes refer to this repository. The history sections describe the code at `bf8a2c8` (svcpatch) on top of `44d9c6f` (proot escape). Section 7 describes the current routing, after the identity cleanup (W2).
 
 ## 1. Identity
 
@@ -16,7 +16,7 @@ The shim (`src/shim/*.h`, built as a unity build from `src/prx.c`) wraps glibc f
 
 - **Static ELF binaries** (no `PT_INTERP`). The loader never runs, so the shim is never loaded. A static glibc `ldconfig.REAL -p` was killed by SIGSYS (exit status 159) under prx, because Android's seccomp policy blocks a call it makes. A static test program that issued raw `svc` calls to open `/etc/os-release` failed, because the path resolved on the host.
 - **Go programs**, including dynamically linked ones. The Go runtime makes system calls itself. Only cgo paths, such as the name resolver, go through libc. No runtime switch makes Go use libc for file I/O on Linux. Examples from the notes: `gh`, `hugo`, `rclone`, `lazygit`, `fzf`. A dynamically linked (cgo) Go language server from a desktop app also saw host paths. It failed on `mkdir /root` with a read-only error.
-- **Raw syscalls in dynamic programs.** Some Rust code (the `rustix` linux_raw backend) and Zig code issue `svc #0` inline. These binaries have an interpreter, so the shim is loaded, but the inline calls never reach it. bun, uv, uvx, ruff and mise do this for path operations (see `b7e42eb`).
+- **Raw syscalls in dynamic programs.** Some Rust code (the `rustix` linux_raw backend) and Zig code issue `svc #0` inline. These binaries have an interpreter, so the shim is loaded, but the inline calls never reach it. bun, uv, uvx, ruff and mise do this for path operations (see `bf8a2c8`).
 
 The constraint that shaped the rest of the design: at `execve` time, prx can tell static from dynamic (`PT_INTERP`) and can recognise Go binaries. It cannot tell whether a dynamic binary contains inline `svc` calls. That is why a name list exists for those tools.
 
@@ -37,7 +37,7 @@ The constraint that shaped the rest of the design: at `execve` time, prx can tel
 
 It was rejected. Go's `SIGURG` use, its `sigaltstack` use and its threads conflict with an in-process SIGSYS handler and with code rewriting. The `-R` rewrite cut stat and open times by only about 10% and made fork+exec slower, so the cost was in translation logic rather than in the trap method.
 
-**proot (chosen).** Run the program under Termux's `proot`, which traces it with ptrace from outside the process. The fallback plan (`d27099e`) gives four reasons:
+**proot (chosen).** Run the program under Termux's `proot`, which traces it with ptrace from outside the process. The fallback plan (`9a90d7f`) gives four reasons:
 
 1. Footprint. The `proot` package is small (the plan estimates a few hundred KB to about 1 MB). It points at the existing prx rootfs with `-r`, so no second copy of the rootfs is needed.
 2. Go runtime. proot does not run inside the process, so it leaves Go's signal handling, `sigaltstack` and threads alone.
@@ -46,7 +46,7 @@ It was rejected. Go's `SIGURG` use, its `sigaltstack` use and its threads confli
 
 The static-binary notes add the deciding argument: static paths are rare, so compatibility matters more than speed. The same notes listed running such tools on the Termux host, and bind-mount tricks, as workarounds. Those stayed manual options.
 
-## 4. Step 1: proot fallback (`d27099e`, hardening `21927b4` and `6379653`)
+## 4. Step 1: proot fallback (`9a90d7f`, hardening `71892f4` and `c5c8f6c`)
 
 **What it routes.** In `prep_exec()` (`src/shim/exec.h`):
 
@@ -62,7 +62,7 @@ The proot environment drops `LD_PRELOAD`, `LD_LIBRARY_PATH` and prx's own variab
 - File work ran about 8-14 times slower (`find` over 5,729 files went from 0.07-0.18 s to 0.9-1.1 s; `tar` about 8 times).
 - Static `open` plus `close` ran about 27 times slower.
 
-**Hardening.** The changes in `21927b4` and `6379653` made the fallback usable for real tools. The main items:
+**Hardening.** The changes in `71892f4` and `c5c8f6c` made the fallback usable for real tools. The main items:
 
 - binaries under a user identity bind (`-b`) also go through the ELF checks;
 - `prx_reap` kills tracees before their proot. proot ignores SIGTERM, and a SIGKILLed proot leaves its tracees detached;
@@ -71,9 +71,9 @@ The proot environment drops `LD_PRELOAD`, `LD_LIBRARY_PATH` and prx's own variab
 - more path-taking syscalls are translated (`openat2`, `unlinkat`, `renameat2`, and others), and `syscall(2)` coverage was extended;
 - `sem_open` publishes with `renameat2(RENAME_NOREPLACE)` when `linkat` is denied, and its fixed 256-slot table became a list.
 
-Smoke tests: 57/57 after `21927b4`, 73/73 after `6379653`.
+Smoke tests: 57/57 after `71892f4`, 73/73 after `c5c8f6c`.
 
-## 5. Step 2: proot escape (`f6c7ee0`, proot-prx fork)
+## 5. Step 2: proot escape (`44d9c6f`, proot-prx fork)
 
 **Why.** Under step 1, a static program's children stay under ptrace. So do the children of forced-list tools. proot's ptrace is inherited, and prx's variables are stripped from the proot environment, so the shim cannot take over those children. The goal is to keep only the binary that needs proot under proot, and to return its dynamic children to the shim.
 
@@ -82,7 +82,7 @@ Smoke tests: 57/57 after `21927b4`, 73/73 after `6379653`.
 - 300 `true` execs: 2.4 s native, 11.1-14.1 s under default proot, 33.3-36.9 s without seccomp.
 - `dd bs=1` with 100,000 reads: 182 ms native, 243 ms under default proot, 16,131 ms without seccomp.
 
-**How it works.** The fork is `proot-prx` (https://github.com/hajunlee213/proot-prx, branch `prx-escape`), based on termux/proot at commit `c0b2d09`.
+**How it works.** The fork is `proot-prx` (https://github.com/hjlee213/proot-prx, branch `prx-escape`), based on termux/proot at commit `c0b2d09`.
 
 1. The shim passes `--prx-escape` only for static targets. The fork advertises the flag in `--help`.
 2. The filter traps a syscall only when the address of its `svc` instruction lies in a reserved low range (`[0x10000, 4 GiB)`) or in the loader's range. The condition uses the instruction address, not the image. A detached dynamic child maps its code high, so its calls are never trapped, even though the inherited filter is still installed. In a measured shim child, no mapping lay below 4 GiB.
@@ -90,7 +90,7 @@ Smoke tests: 57/57 after `21927b4`, 73/73 after `6379653`.
 4. After `PTRACE_EVENT_EXEC`, proot detaches that process.
 5. The trampoline is code in the shim's constructor. It sees `PRX_ESC_EXEC=1` and `--prx-esc`, clears the flag, and runs the normal `execve` path on the real target. The normal classification then applies. A static child goes to proot again (with a new tracer). A forced-list child goes to proot. A dynamic child runs natively.
 
-Environment contract (set in `f6c7ee0`):
+Environment contract (set in `44d9c6f`):
 
 | Variable | Set by | Meaning |
 |---|---|---|
@@ -129,7 +129,7 @@ With the built prx, `find /usr/lib` took about 196 ms with escape on, against 19
 - Auto-detection order: `proot-prx` in `PATH`, then `proot-prx` next to the prx script, then `proot`. Without `proot-prx`, prx uses Termux proot and escape is off.
 - Escape can be turned off per session with `PRX_PROOT_ESCAPE=0`.
 
-## 6. Step 3: svcpatch (`b7e42eb`)
+## 6. Step 3: svcpatch (`bf8a2c8`)
 
 **Why.** The forced list (bun, uv, uvx, ruff, mise) consists of dynamic programs whose path calls come from inline `svc #0` (rustix linux_raw, Zig). The shim never sees those calls. Under proot, the whole tree stayed traced.
 
@@ -144,7 +144,7 @@ Two ways to fix this were considered:
 
 The second was chosen.
 
-**How.** It runs only on aarch64, and only for programs whose name is in the tool list. At `b7e42eb` the list was `PRX_SVCPATCH`, extended with `svcpatch.conf` or `-e`.
+**How.** It runs only on aarch64, and only for programs whose name is in the tool list. At `bf8a2c8` the list was `PRX_SVCPATCH`, extended with `svcpatch.conf` or `-e`.
 
 After the identity cleanup (W2), the tool list is `PRX_RAWSYS`: one list for svcpatch with proot as the fallback; `PRX_SVCPATCH` is an on/off switch. The preset is `bun:uv:uvx:ruff:mise`, and the list can be extended with `rawsys.conf` or `-e`.
 

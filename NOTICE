@@ -1,5 +1,5 @@
 prx-hybrid
-Copyright 2026 Hajun Lee and contributors
+Copyright 2026 hjlee213 and contributors
 
 prx-hybrid is licensed under the Apache License, Version 2.0. See LICENSE.
 
@@ -30,5 +30,5 @@ Changes from upstream
 proot-prx is a separate program, licensed under the GNU General Public License,
 version 2 or later (GPL-2.0-or-later). It is a fork of termux/proot. proot-prx is not
 part of prx-hybrid and its source code is not included in this product. It is
-distributed from its own repository, https://github.com/hajunlee213/proot-prx. prx-hybrid
+distributed from its own repository, https://github.com/hjlee213/proot-prx. prx-hybrid
 runs proot-prx only as a separate process, started with execve.

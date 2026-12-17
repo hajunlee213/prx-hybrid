@@ -60,7 +60,7 @@ License: Apache-2.0
  /usr/share/doc/prx/LICENSE (on Debian also in
  /usr/share/common-licenses/Apache-2.0).
 C
-printf 'prx (%s) unstable; urgency=low\n\n  * Packaged.\n\n -- Hajun Lee <hajunlee213@users.noreply.github.com>  %s\n' \
+printf 'prx (%s) unstable; urgency=low\n\n  * Packaged.\n\n -- hjlee213 <220999771+hjlee213@users.noreply.github.com>  %s\n' \
   "$ver" "$(date -R)" | gzip -9n > "$D/changelog.Debian.gz"
 cat > "$P/DEBIAN/control" <<C
 Package: prx
@@ -71,7 +71,7 @@ Architecture: all
 Depends: $DEPENDS
 Recommends: $RECOMMENDS
 Suggests: $SUGGESTS
-Maintainer: Hajun Lee <hajunlee213@users.noreply.github.com>
+Maintainer: hjlee213 <220999771+hjlee213@users.noreply.github.com>
 Description: user-space container and path-translation engine
  prx runs a glibc-based Linux root filesystem as an unprivileged user,
  without root, namespaces or ptrace. Paths are translated by an LD_PRELOAD

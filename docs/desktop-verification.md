@@ -1,6 +1,6 @@
 # Desktop Linux Verification Guide
 
-This checks three fixes from hardening v2 (`6379653`) that could not be verified on an Android (Termux) device, on a desktop Linux machine.
+This checks three fixes from hardening v2 (`c5c8f6c`) that could not be verified on an Android (Termux) device, on a desktop Linux machine.
 The document is meant to be usable on its own. Detailed notes from the Android side (for example `~/docs/prx-hardening-v2-plan.md`) are kept outside the repository and are not available on the desktop.
 
 **Status: done.** All three items passed. Upstream proot 5.4.0 also supports the `!` bind syntax, so `PRX_PROOT_NODEREF=1` is correct.
@@ -16,7 +16,7 @@ The proot seccomp acceleration failure (`rc=255`) on a kernel 7.0 host is outsid
 ## 1. Preparation
 
 ```sh
-git clone https://github.com/hajunlee213/prx-hybrid.git && cd prx-hybrid
+git clone https://github.com/hjlee213/prx-hybrid.git && cd prx-hybrid
 sudo apt install -y build-essential proot xz-utils   # adjust for your distro. proot is for item 2-3 (upstream proot)
 uname -r; ldd --version | head -1; proot --version 2>&1 | head -2   # record the results
 prx build && bash tests/smoke.sh                      # Termux (Android): 73 pass; Ubuntu desktop: 79 pass (plain `make` only prints usage)
